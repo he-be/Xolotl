@@ -369,6 +369,8 @@ int main(int argc, char** argv) {
             if (!mplan[(size_t) g.c].ok) need_mmvq = true;
             tc_slot = std::max(tc_slot, mplan[(size_t) g.c].SL2);
         }
+        for (const auto& le : rset)   // a class only the RAM tier has is staged and transcoded too
+            tc_slot = std::max(tc_slot, mplan[(size_t) G.cls(le.first, le.second)].SL2);
         if (!rset.empty()) need_mmvq = true;   // the RAM tier's experts run on native_expert_grouped from staging slots
     }
     // staging slots for the RAM tier's blobs during a prompt chunk (a sub-run stages at most this many distinct experts)
@@ -496,11 +498,28 @@ int main(int argc, char** argv) {
             while (i1 < ne && G.cls(layer, ee[i1]) == c) ++i1;
 #if defined(DS41_HELPER_MMQ)
             const MmqPlan& MP = mplan[(size_t) c];
-            bool has_ram = false;   // a class run with RAM-tier experts
-            for (int64_t i = i0; i < i1 && !has_ram; ++i) has_ram = !dptr[(size_t) (layer * G.n_experts + ee[i])];
-            bool all_in_ram = has_ram && cst_slots > 0;   // ... and every expert of the run has a RAM copy (--vram-cache 1)
-            for (int64_t i = i0; i < i1 && all_in_ram; ++i) all_in_ram = hptr[(size_t) (layer * G.n_experts + ee[i])] != nullptr;
-            if (use_mmq && MP.ok && all_in_ram) {
+            // in place only if every expert of the run is still in ITS OWN slot of the slab: with --vram-cache 1 the
+            // decode path moves RAM-tier blobs into victims' slots (dptr changes, slot_of does not), so an expert can
+            // be on the card at another slot (slot_of -1 or stale) - reading the slab by slot_of then multiplied the
+            // wrong blob or ran off the group (the CUDA illegal address after a long prompt, 11/30)
+            bool all_home = true;
+            {
+                const int32_t gi = grp_of[(size_t) (layer * NCL + c)];
+                const size_t SLc = (size_t) cstride[(size_t) c];
+                for (int64_t i = i0; i < i1 && all_home; ++i) {
+                    const size_t at = (size_t) (layer * G.n_experts + ee[i]);
+                    const int32_t q = slot_of[at];
+                    all_home = gi >= 0 && q >= 0 && dptr[at] &&
+                               dptr[at] == (unsigned long long) (slab + grps[(size_t) gi].off + (size_t) q * SLc);
+                }
+            }
+            // otherwise staged: every expert from its card copy (D2D) or its RAM copy (H2D)
+            bool can_stage = !all_home && cst_slots > 0;
+            for (int64_t i = i0; i < i1 && can_stage; ++i) {
+                const size_t at = (size_t) (layer * G.n_experts + ee[i]);
+                can_stage = dptr[at] != 0 || hptr[at] != nullptr;
+            }
+            if (use_mmq && MP.ok && can_stage) {
                 // sub-runs of at most kTc experts (dense slots 0..nq-1 in the staging area) and kMr rows; each expert's blob
                 // goes up from the RAM tier on the kernel stream right before the products (the previous sub-run's kernels
                 // are done with the slots by then); the products read the staging area at the class stride
@@ -522,7 +541,9 @@ int main(int argc, char** argv) {
                         if (nq == 0 && k > kMr) k = kMr;
                         const size_t at = (size_t) (layer * G.n_experts + e), eb = src.expert_bytes(layer, e);
                         uint8_t* slot = d_cstage + (size_t) nq * SL;   // dense at the class stride (MMQ counts it in blocks)
-                        if (!ck(cudaMemcpyAsync(slot, hptr[at], eb, cudaMemcpyHostToDevice, cs[0]), "chunk stage h2d")) return 4;
+                        if (dptr[at]) {   // on the card (maybe in another slot): a device copy
+                            if (!ck(cudaMemcpyAsync(slot, (const void*) dptr[at], eb, cudaMemcpyDeviceToDevice, cs[0]), "chunk stage d2d")) return 4;
+                        } else if (!ck(cudaMemcpyAsync(slot, hptr[at], eb, cudaMemcpyHostToDevice, cs[0]), "chunk stage h2d")) return 4;
                         if (SL > eb && !ck(cudaMemsetAsync(slot + eb, 0, SL - eb, cs[0]), "chunk stage pad")) return 4;   // the slab's zero padding
                         ++ncstaged;
                         bnd.push_back(bnd.back() + (int32_t) k);
@@ -569,7 +590,7 @@ int main(int argc, char** argv) {
                 i0 = i1;
                 continue;
             }
-            if (use_mmq && MP.ok && !has_ram) {
+            if (use_mmq && MP.ok && all_home) {
                 const Grp& g = grps[(size_t) grp_of[(size_t) (layer * NCL + c)]];
                 const size_t SL = (size_t) cstride[(size_t) c];
                 const sk::NativeExpertLayout& GL = gll[(size_t) c];
