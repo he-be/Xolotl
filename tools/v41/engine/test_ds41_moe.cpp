@@ -335,6 +335,7 @@ int main(int argc, char ** argv) {
     const Ds41MoeStats st = tier.stats();
     std::printf("stats: %lld hit, %lld cpu, %lld pcie, %lld file; worst rel %.3e -> %s\n", (long long) st.hits, (long long) st.cpu,
                 (long long) st.pcie, (long long) st.file_tier, worst, fails ? "FAIL" : "PASS");
+    if (const std::string sr = tier.shadow_report(false); !sr.empty()) std::printf("%s\n", sr.c_str());   // STRATA_DS41_REMOTE_SHADOW
     tier.close();
     return fails ? 1 : 0;
 }

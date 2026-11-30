@@ -534,7 +534,7 @@ struct Shadow {
     uint64_t inst = 0;
     bool s_reg = false, c_reg = false;
     const float* c_out_dev = nullptr; ///< c->out() as the card sees it (mapped)
-    double next_open = 0;             ///< now_ms() of the next try to (re)open the segments
+    double next_open = 0, next_copen = 0;   ///< now_ms() of the next try to (re)open the segments
     int64_t conn_gen = -1;            ///< the connection `pcset` was copied from
     bool failed = false;              ///< a request failed on the helper's side: no posts until the next connection
     std::vector<uint8_t> pcset;       ///< the helper's set (layer * n_experts + expert), from the last connection
@@ -2209,6 +2209,7 @@ bool shadow_link(Ds41MoeImpl& im) {
                 sh.cmap.close();
                 sh.c = nullptr; sh.c_reg = false; sh.c_out_dev = nullptr;
             }
+            sh.next_copen = 0;   // the new bridge's chunk segment: look right away
             if (sh.s) {
                 if (sh.s_reg) cudaHostUnregister(sh.s);
                 sh.map.close();
@@ -2230,8 +2231,8 @@ bool shadow_link(Ds41MoeImpl& im) {
     }
     if (!alive(sh.s)) return false;
     // the prompt-chunk segment: the bridge makes it at its first connection
-    if (!sh.c && now >= sh.next_open) {
-        sh.next_open = now + 1000.0;
+    if (!sh.c && now >= sh.next_copen) {
+        sh.next_copen = now + 1000.0;
         std::string e;
         if (sh.cmap.open(sh.name + "_chunk", false, e, 0)) {
             Ds41RemoteChunk* c = (Ds41RemoteChunk*) sh.cmap.data();
@@ -3461,6 +3462,18 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
         if (const char* v = std::getenv("STRATA_DS41_REMOTE_DEADLINE_US")) sh->deadline_ms = std::atof(v) / 1000.0;
         if (const char* v = std::getenv("STRATA_DS41_REMOTE_CHUNK_DEADLINE_MS")) sh->chunk_deadline_ms = std::atof(v);
         if (const char* v = std::getenv("STRATA_DS41_REMOTE_STALE_MS")) sh->stale_ms = std::atof(v);
+        // STRATA_DS41_REMOTE_SET=<rank file> (optional): the helper's set before it ever connects (the helper's --rank
+        // file), so the references to it are counted while it is absent; a connection's holds[] replace it
+        if (const char* sp = std::getenv("STRATA_DS41_REMOTE_SET"); sp && *sp) {
+            std::string e2;
+            const auto rk = ds41_read_ranked(sp, e2);
+            sh->pcset.assign((size_t) (geom.n_layers * geom.n_experts), 0);
+            for (const auto& le : rk)
+                if (le.first >= 0 && le.first < geom.n_layers && le.second >= 0 && le.second < geom.n_experts)
+                    sh->pcset[(size_t) (le.first * geom.n_experts + le.second)] = 1;
+            std::fprintf(stderr, "ds41_moe: shadow: STRATA_DS41_REMOTE_SET=%s: %zu experts until the helper connects%s%s\n", sp,
+                         rk.size(), e2.empty() ? "" : " - ", e2.c_str());
+        }
         std::fprintf(stderr, "ds41_moe: STRATA_DS41_REMOTE=%s shadow mode: the engine computes every expert; the helper's sums "
                              "replace its set's rows when they come in time (decode %.0f us, prompt chunks %.0f ms after the post)\n",
                      rn, sh->deadline_ms * 1000.0, sh->chunk_deadline_ms);
