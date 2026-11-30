@@ -739,6 +739,7 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stderr, "ds41_helper: %s (CUDA%d): %zu experts, %.2f GiB (profile from %.1f GiB), loaded in %.1f s - serving '%s'\n",
                  prop.name, a.device, set.size(), held_b / 1073741824.0, a.skip_gib, (now_ms() - t0) / 1000.0, a.name.c_str());
+    S.beat_ms.store(ds41_mono_ms(), std::memory_order_relaxed);
     S.ready.store(1, std::memory_order_release);
 
     int64_t last = 0, served = 0;
@@ -769,8 +770,11 @@ int main(int argc, char** argv) {
     void *d_wxq = nullptr, *d_wscratch = nullptr;
     float* d_wout = nullptr;
     cudaStream_t wst = nullptr;
-    const int wc = G.cls(set.front().first, set.front().second);
-    if (warm_us > 0) {
+    // the keep-warm expert: the card's first (an empty card set, --gib 0, keeps the card warm with nothing: no
+    // pointer to run - every expert then comes from the RAM tier's staging)
+    const bool warm_ok = warm_us > 0 && !set.empty();
+    const int wc = set.empty() ? -1 : G.cls(set.front().first, set.front().second);
+    if (warm_ok) {
         const unsigned long long p = dptr[(size_t) (set.front().first * G.n_experts + set.front().second)];
         const int32_t meta[6] = {0, 1, 1, 0, 0, 0};   // start {0, 1}, n_groups 1, dst 0, tok 0
         if (!ck(cudaMalloc(&d_wmeta, 64), "keep-warm meta") || !ck(cudaMemcpy(d_wmeta, &p, 8, cudaMemcpyHostToDevice), "keep-warm ptr") ||
@@ -782,7 +786,7 @@ int main(int argc, char** argv) {
             !ck(cudaStreamCreateWithFlags(&wst, cudaStreamNonBlocking), "keep-warm stream"))
             return fail("keep-warm");
     }
-    double last_busy = now_ms(), last_req = last_busy;
+    double last_busy = now_ms(), last_req = last_busy, last_beat = 0;
     int64_t nstaged = 0;
 #ifdef _WIN32
     // the serving thread spins between requests; keep the scheduler from parking it behind the pool's workers
@@ -801,6 +805,7 @@ int main(int argc, char** argv) {
                     const int cst = serve_chunk();
                     C->status.store(cst, std::memory_order_relaxed);
                     C->done.store(cr, std::memory_order_release);
+                    S.beat_ms.store(ds41_mono_ms(), std::memory_order_relaxed);
                     clast = cr;
                     last_busy = last_req = now_ms();
                     cbusy += last_busy - tc;
@@ -818,7 +823,11 @@ int main(int argc, char** argv) {
                 if (std::getenv("DS41_HELPER_PROF"))
                     std::fprintf(stderr, "ds41_helper: keep-warm %s\n", warm_on ? "on" : "off (idle)");
             }
-            if (warm_us > 0 && warm_on && (now_ms() - last_busy) * 1000.0 >= warm_us) {
+            if (now_ms() - last_beat >= 50.0) {   // the heartbeat the bridge watches (a helper that died stops it)
+                last_beat = now_ms();
+                S.beat_ms.store(ds41_mono_ms(), std::memory_order_relaxed);
+            }
+            if (warm_ok && warm_on && (now_ms() - last_busy) * 1000.0 >= warm_us) {
                 if (cudaStreamQuery(wst) != cudaErrorNotReady)   // never queue more than one
                     sk::native_expert_grouped(gll[(size_t) wc], (const unsigned long long*) d_wmeta, (const int32_t*) (d_wmeta + 16),
                                               (const int32_t*) (d_wmeta + 24), (const int32_t*) (d_wmeta + 28),
@@ -996,6 +1005,7 @@ int main(int argc, char** argv) {
         if (cpu_done.valid()) cpu_done.wait();
         S.status.store(status, std::memory_order_relaxed);
         S.done.store(r, std::memory_order_release);
+        S.beat_ms.store(ds41_mono_ms(), std::memory_order_relaxed);
         last = r;
         last_busy = last_req = now_ms();
         ++served;

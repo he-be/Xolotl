@@ -4588,6 +4588,8 @@ int main(int argc, char ** argv) {
                              st.fwait_ms / n, 100.0 * (st.fwait_ms / n) / std::max(1e-9, dec_ms / n));
             }
 #endif
+            // STRATA_DS41_REMOTE_SHADOW: this request's helper share (its prompt and its decode), then a fresh window
+            if (const std::string sr = tier.shadow_report(true); !sr.empty()) std::fprintf(stderr, "serve: %s\n", sr.c_str());
             tier.rebalance_tick(true);   // the gap until the next request: retire a large batch for the reader
             if (prof_req_on) { Ds41MoeTier::profiler(false); prof_req_on = false; }
             std::printf("DONE %d %d %.1f %.1f %s 0 0 %d %lld %lld 0 %lld 0 %d\n", gen, total, prompt_ms, dec_ms, finish, reused,
@@ -4748,6 +4750,7 @@ int main(int argc, char ** argv) {
                  fd_tier / 1000.0, pst.file_ms / 1000.0, fd_logits / 1000.0);
     dense.embd_prof_report("prompt");
     tier.lru_stat_report("prompt");
+    if (const std::string sr = tier.shadow_report(false); !sr.empty()) std::fprintf(stderr, "prompt %s\n", sr.c_str());
     if (a.ppl) {
         double nll = 0;
         int n = 0, top1 = 0;
@@ -5046,6 +5049,7 @@ int main(int argc, char ** argv) {
                  (long long) st.prefetch_dummy, (long long) st.prefetched_useful);
     dense.embd_prof_report("decode");
     tier.lru_stat_report("decode");
+    if (const std::string sr = tier.shadow_report(false); !sr.empty()) std::fprintf(stderr, "run %s\n", sr.c_str());
     if (dprof && !spec)
         std::fprintf(stderr, "decode head: %.2f ms/token (%.0f ms over %d tokens)\n", dec_head_ms / std::max(1, gen - 1),
                      dec_head_ms, gen);

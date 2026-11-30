@@ -513,6 +513,55 @@ struct RemoteChunk {
     double wait_ms = 0;
 };
 
+/// STRATA_DS41_REMOTE=<name> + STRATA_DS41_REMOTE_SHADOW=1 (opt-in, 2026-11-30): the "upgrade layer".  The helper (on
+/// another box, through ds41_remote_tcp --engine-side --persist) holds a set of experts in better weights.  The engine
+/// still computes EVERY expert itself - its placement, arena and outputs are those of a run without a helper - and
+/// posts the entries of the helper's set to it alongside.  When the helper's per-token sums come back before the
+/// deadline, they replace the engine's own rows of those entries in the weighted sum (and the V100's share of them,
+/// RemoteScope); when they do not, or the helper is not there, the engine's own rows stand, bit for bit as without
+/// it.  Nothing waits for a helper that is gone: the segments are opened lazily (the engine starts without them), a
+/// stale heartbeat or ready = 0 means "no helper", and a request still out from an earlier call blocks only the next
+/// posts (a slow helper gets fewer layers), never the engine.  The request number is the generation: a reply is used
+/// only by the call that posted it.
+///   STRATA_DS41_REMOTE_DEADLINE_US   decode / verify calls: from the post, how long the sum may wait (default 1500)
+///   STRATA_DS41_REMOTE_CHUNK_DEADLINE_MS  prompt chunks: the same (default 400)
+///   STRATA_DS41_REMOTE_STALE_MS      no heartbeat for this long = the helper is gone (default 2000)
+struct Shadow {
+    std::string name;
+    Ds41RemoteMap map, cmap;
+    Ds41RemoteShm* s = nullptr;       ///< the decode segment (null = not open)
+    Ds41RemoteChunk* c = nullptr;     ///< the prompt-chunk segment (null = not open)
+    uint64_t inst = 0;
+    bool s_reg = false, c_reg = false;
+    const float* c_out_dev = nullptr; ///< c->out() as the card sees it (mapped)
+    double next_open = 0;             ///< now_ms() of the next try to (re)open the segments
+    int64_t conn_gen = -1;            ///< the connection `pcset` was copied from
+    bool failed = false;              ///< a request failed on the helper's side: no posts until the next connection
+    std::vector<uint8_t> pcset;       ///< the helper's set (layer * n_experts + expert), from the last connection
+    int64_t n = 0, cn = 0;            ///< the last decode / chunk request numbers posted
+    double deadline_ms = 1.5, chunk_deadline_ms = 400.0, stale_ms = 2000.0;
+    /// the call whose entries are out (post -> RemoteScope -> the sum -> ~RemoteScope)
+    struct Call {
+        bool posted = false, chunk = false, collected = false, arrived = false;
+        int64_t seq = 0, layer = -1;
+        int nt = 0, nr = 0;
+        double t_post = 0;
+        std::vector<int32_t> first_j;   ///< reply row q -> the routing index of that token's first helper entry
+        std::vector<char> pc_j;         ///< routing index -> 1 = a helper entry (its row is replaced when the reply came)
+    } call;
+    int64_t seq = 0;
+    int32_t* d_rows = nullptr;        ///< prompt chunks: first_j on the card (scatter_rows_f32)
+    int64_t d_rows_cap = 0;
+    std::vector<float> w2;            ///< prompt chunks: the call's weights with the reply's rows at 1 / 0
+    /// per kind (0 = decode / verify, 1 = prompt chunk): entries (= references to the helper's set)
+    struct Stat {
+        int64_t refs = 0, posted = 0, replaced = 0, late = 0, failed = 0, absent = 0, busy = 0, toobig = 0, off = 0;
+        int64_t calls = 0, calls_posted = 0, calls_replaced = 0;
+        double wait_ms = 0;
+    } st[2];
+    int64_t opens = 0, conns = 0;
+};
+
 /// STRATA_CHUNK_CPU (xolotl 2026-11-08): a small prompt batch - an agent turn's tool output - streams ~185 distinct
 /// experts a layer to the card for ~5 tokens each: a 161-token turn moved 59 GB (47 GB of it from the RAM arena) in
 /// 3.7 s, the 15.8 GB/s the link gives, while its kernels took 0.47 s.  Here the CPU pool computes the layer's
@@ -678,6 +727,7 @@ struct Gpu {
     Arena arena;
     std::unique_ptr<Remote> remote;    ///< STRATA_DS41_REMOTE (null = off)
     std::unique_ptr<RemoteChunk> rchunk;   ///< its prompt-chunk segment (null = off)
+    std::unique_ptr<Shadow> shadow;        ///< STRATA_DS41_REMOTE_SHADOW=1 (null = off; then remote / rchunk are null)
     std::unique_ptr<ChunkCpu> ccpu;        ///< STRATA_CHUNK_CPU: the CPU's share of a prompt chunk (null = never used)
     std::unique_ptr<SpecStash> spec;   ///< spec_read's stash (opened on first use)
     std::unique_ptr<ReadPool> rpool;   ///< D3's file-tier readers (persistent; created on first use)
@@ -1210,6 +1260,15 @@ struct RemoteTier {
     std::vector<int32_t> j_ids;
     std::vector<float> j_w;
     const float* j_x = nullptr;
+    /// STRATA_DS41_REMOTE_SHADOW: the job's entries the shadow helper also computes (empty = none).  The job then also
+    /// sums its rows WITHOUT them into h_out2 (same compact rows as h_out): RemoteScope adds that one when the helper's
+    /// reply came, h_out (bit for bit the plain job) when it did not.
+    std::vector<char> j_pc;
+    float* h_out2 = nullptr;
+    int64_t h_out2_tok = 0;
+    void* dw2[2] = {nullptr, nullptr};
+    void* dout2[2] = {nullptr, nullptr};
+    float* hw2[2] = {nullptr, nullptr};
     int64_t calls = 0, entries = 0;
     double wait_ms = 0;
     /// profile window (MIMO_CHUNK_PROF / DS41_PROF_X prints and resets it): the card's busy time per job (worker side,
@@ -1706,6 +1765,35 @@ bool remote_compute(Ds41MoeImpl& im, RemoteTier& r) {
             }
             const int64_t o_off = put(off.data(), 4 * off.size()), o_pos = put(pos.data(), 4 * pos.size());
             if (o_off < 0 || o_pos < 0) return meta_full();
+            // STRATA_DS41_REMOTE_SHADOW: the same sums without the shadow helper's entries (h_out2)
+            const bool split = !r.j_pc.empty() && !r.bf16_out;
+            int64_t o_off2 = -1, o_pos2 = -1;
+            size_t nw2 = 0;
+            if (split) {
+                if (!r.dw2[bi]) {
+                    const size_t neb = (size_t) RemoteTier::kRB * (size_t) K;   // remote_build's NEB
+                    if (cudaMalloc(&r.dw2[bi], neb * 4) != cudaSuccess ||
+                        cudaMalloc(&r.dout2[bi], (size_t) RemoteTier::kRB * (size_t) H * 4) != cudaSuccess ||
+                        cudaHostAlloc((void**) &r.hw2[bi], neb * 4, cudaHostAllocPortable) != cudaSuccess)
+                        return false;
+                }
+                std::vector<int32_t> off2((size_t) m + 1, 0), pos2;
+                pos2.reserve(NS);
+                for (int u = 0; u < m; ++u) {
+                    for (int64_t k = 0; k < K; ++k) {
+                        const int32_t cj = u * (int32_t) K + (int32_t) k;
+                        if (posof[(size_t) cj] < 0) continue;
+                        const int32_t jj = src_e[(size_t) cj];
+                        if (r.j_pc[(size_t) t0 * (size_t) K + (size_t) jj]) continue;
+                        pos2.push_back(posof[(size_t) cj]);
+                        r.hw2[bi][nw2++] = w[jj];
+                    }
+                    off2[(size_t) u + 1] = (int32_t) pos2.size();
+                }
+                o_off2 = put(off2.data(), 4 * off2.size());
+                o_pos2 = pos2.empty() ? o_off2 : put(pos2.data(), 4 * pos2.size());
+                if (o_off2 < 0 || o_pos2 < 0) return meta_full();
+            }
             if (r.meta_batch) {   // the block's metadata in one copy, then its launches
                 if (at > 0 && cudaMemcpyAsync(dm, hmeta, at, cudaMemcpyHostToDevice, r.s) != cudaSuccess) return false;
                 for (auto& f : L) f();
@@ -1720,12 +1808,20 @@ bool remote_compute(Ds41MoeImpl& im, RemoteTier& r) {
             else
                 ds41_gather_wsum_f32((const float*) r.d_parts, (const int32_t*) (dm + o_off), (const int32_t*) (dm + o_pos),
                                      (const float*) dw, (size_t) m, (size_t) H, (float*) dout, r.s);
+            if (split) {
+                if (nw2 > 0 && cudaMemcpyAsync(r.dw2[bi], r.hw2[bi], nw2 * 4, cudaMemcpyHostToDevice, r.s) != cudaSuccess) return false;
+                ds41_gather_wsum_f32((const float*) r.d_parts, (const int32_t*) (dm + o_off2), (const int32_t*) (dm + o_pos2),
+                                     (const float*) r.dw2[bi], (size_t) m, (size_t) H, (float*) r.dout2[bi], r.s);
+            }
         }
         if (xprof) cudaEventRecord(r.pe[2], r.s);
         if (pipe && (cudaEventRecord(r.ev_k[bi], r.s) != cudaSuccess || cudaStreamWaitEvent(sd, r.ev_k[bi], 0) != cudaSuccess))
             return false;
         if (r.bf16_out ? cudaMemcpyAsync(r.h_outb + (size_t) r.c_n * (size_t) H, dout, (size_t) m * (size_t) H * 2, cudaMemcpyDeviceToHost, sd) != cudaSuccess
                        : cudaMemcpyAsync(r.h_out + (size_t) r.c_n * (size_t) H, dout, (size_t) m * (size_t) H * 4, cudaMemcpyDeviceToHost, sd) != cudaSuccess)
+            return false;
+        if (!r.j_pc.empty() && !r.bf16_out &&
+            cudaMemcpyAsync(r.h_out2 + (size_t) r.c_n * (size_t) H, r.dout2[bi], (size_t) m * (size_t) H * 4, cudaMemcpyDeviceToHost, sd) != cudaSuccess)
             return false;
         if (pipe && cudaEventRecord(r.ev_dn[bi], sd) != cudaSuccess) return false;
         if (xprof) cudaEventRecord(r.pe[3], r.s);
@@ -2081,6 +2177,241 @@ void remote_prof_print(RemoteTier& r, const char* what) {
     r.p_blk = r.p_blkw = r.p_rows = 0;
 }
 
+// ---- STRATA_DS41_REMOTE_SHADOW (see Shadow) -------------------------------------------------------------------------
+
+/// Is the helper there now?  (Re)opens the segments at most once a second while it is not; copies its set when a new
+/// connection's holds are in place.  Never waits.
+bool shadow_link(Ds41MoeImpl& im) {
+    Shadow& sh = *im.gpu->shadow;
+    auto alive = [&](const Ds41RemoteShm* s) {
+        return s && s->instance == sh.inst && s->ready.load(std::memory_order_acquire) == 1 &&
+               (double) (ds41_mono_ms() - s->beat_ms.load(std::memory_order_relaxed)) < sh.stale_ms;
+    };
+    const double now = now_ms();
+    if (!alive(sh.s) && now >= sh.next_open) {
+        sh.next_open = now + 1000.0;
+        // a bridge that restarted made a new segment under the same name: look before dropping the one we have
+        uint64_t inst = 0;
+        bool ok = false;
+        {
+            Ds41RemoteMap m2;
+            std::string e;
+            if (m2.open(sh.name, false, e, 0)) {
+                const Ds41RemoteShm* s2 = m2.shm();
+                ok = s2->magic == Ds41RemoteShm::kMagic && s2->version == Ds41RemoteShm::kVersion &&
+                     s2->n_layers == im.g.n_layers && s2->n_experts == im.g.n_experts && s2->n_embd == im.g.n_embd;
+                inst = s2->instance;
+            }
+        }
+        if (ok && (!sh.s || inst != sh.inst)) {
+            if (sh.c) {
+                if (sh.c_reg) cudaHostUnregister(sh.c);
+                sh.cmap.close();
+                sh.c = nullptr; sh.c_reg = false; sh.c_out_dev = nullptr;
+            }
+            if (sh.s) {
+                if (sh.s_reg) cudaHostUnregister(sh.s);
+                sh.map.close();
+                sh.s = nullptr; sh.s_reg = false;
+            }
+            std::string e;
+            if (sh.map.open(sh.name, false, e, sizeof(Ds41RemoteShm))) {
+                sh.s = sh.map.shm();
+                sh.inst = sh.s->instance;
+                sh.s_reg = cudaHostRegister(sh.s, sizeof(Ds41RemoteShm), cudaHostRegisterDefault) == cudaSuccess;
+                if (!sh.s_reg) cudaGetLastError();
+                sh.n = sh.s->req.load(std::memory_order_acquire);
+                sh.conn_gen = -1;
+                ++sh.opens;
+                std::fprintf(stderr, "ds41_moe: shadow: opened %s (segment %llx%s)\n", sh.name.c_str(), (unsigned long long) sh.inst,
+                             sh.s_reg ? "" : ", not pinned");
+            }
+        }
+    }
+    if (!alive(sh.s)) return false;
+    // the prompt-chunk segment: the bridge makes it at its first connection
+    if (!sh.c && now >= sh.next_open) {
+        sh.next_open = now + 1000.0;
+        std::string e;
+        if (sh.cmap.open(sh.name + "_chunk", false, e, 0)) {
+            Ds41RemoteChunk* c = (Ds41RemoteChunk*) sh.cmap.data();
+            void* dp = nullptr;
+            if (c->magic != Ds41RemoteChunk::kMagic || c->n_embd != im.g.n_embd || c->has_w != 1 || c->out_rows < c->cap_tok) {
+                sh.cmap.close();   // not the persistent bridge's (no per-token sums): prompts stay local
+            } else if (cudaHostRegister(c, (size_t) c->bytes, cudaHostRegisterMapped) != cudaSuccess ||
+                       cudaHostGetDevicePointer(&dp, c->out(), 0) != cudaSuccess) {
+                cudaGetLastError();
+                sh.cmap.close();
+                std::fprintf(stderr, "ds41_moe: shadow: cannot map %s_chunk - prompts stay local\n", sh.name.c_str());
+            } else {
+                sh.c = c;
+                sh.c_reg = true;
+                sh.c_out_dev = (const float*) dp;
+                sh.cn = c->req.load(std::memory_order_acquire);
+                std::fprintf(stderr, "ds41_moe: shadow: opened %s_chunk (%lld rows, %lld entries)\n", sh.name.c_str(),
+                             (long long) c->cap_tok, (long long) c->cap_ent);
+            }
+        }
+    }
+    const int64_t gen = sh.s->conn_gen.load(std::memory_order_acquire);
+    if (gen != sh.conn_gen) {   // a new connection: its set, a clean slate
+        const size_t np = (size_t) (im.g.n_layers * im.g.n_experts);
+        sh.pcset.assign(sh.s->holds, sh.s->holds + np);
+        int64_t held = 0;
+        for (uint8_t b : sh.pcset) held += b != 0;
+        sh.conn_gen = gen;
+        sh.failed = false;
+        ++sh.conns;
+        // the bridge closed out what the old link had in flight (done = req): start from there
+        if (sh.s->done.load(std::memory_order_acquire) == sh.s->req.load(std::memory_order_acquire)) sh.n = sh.s->req.load();
+        if (sh.c && sh.c->done.load(std::memory_order_acquire) == sh.c->req.load(std::memory_order_acquire)) sh.cn = sh.c->req.load();
+        std::fprintf(stderr, "ds41_moe: shadow: helper connected (connection %lld): %lld experts in its set\n", (long long) gen,
+                     (long long) held);
+    }
+    return true;
+}
+
+/// Posts the call's entries of the helper's set (w != 0) when the helper is there and done with the last request;
+/// counts them either way.  Called before RemoteScope (it needs the routing as it came: the V100's entries too).
+void shadow_post(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, const float* w, const float* x, bool chunk) {
+    Shadow& sh = *im.gpu->shadow;
+    Shadow::Call& cl = sh.call;
+    cl.posted = cl.collected = cl.arrived = false;
+    cl.chunk = chunk;
+    if (!ids || !w || !x || n <= 0 || layer < 0 || layer >= im.g.n_layers || !im.g.routed(layer)) return;
+    Shadow::Stat& S = sh.st[chunk ? 1 : 0];
+    ++S.calls;
+    const bool up = shadow_link(im);
+    if (sh.pcset.empty()) return;   // never connected: the set is not known yet
+    const int64_t NX = im.g.n_experts, K = im.g.top_k, NE = (int64_t) n * K, H = im.g.n_embd;
+    const uint8_t* set = sh.pcset.data() + (size_t) (layer * NX);
+    // the V100's sums cannot be split in bf16 (STRATA_REMOTE_BF16_OUT): its experts stay out of the helper's share
+    const bool skip_v100 = im.remote && im.remote->bf16_out;
+    auto mine = [&](int64_t j) {
+        const int32_t e = ids[j];
+        return e >= 0 && e < NX && w[j] != 0.0f && set[e] && !(skip_v100 && im.remote->held(layer, e, NX));
+    };
+    int64_t nr = 0;
+    for (int64_t j = 0; j < NE; ++j) nr += mine(j) ? 1 : 0;
+    if (nr == 0) return;
+    S.refs += nr;
+    static const bool defer = std::getenv("STRATA_FILE_DEFER") != nullptr;   // its weight edits would collide
+    if (defer || sh.failed) { S.off += nr; return; }
+    if (!up) { S.absent += nr; return; }
+    cl.pc_j.assign((size_t) NE, 0);
+    cl.first_j.clear();
+    if (!chunk) {
+        Ds41RemoteShm& R = *sh.s;
+        if (R.done.load(std::memory_order_acquire) != sh.n) { S.busy += nr; return; }
+        if (n > Ds41RemoteShm::kMaxTok || nr > Ds41RemoteShm::kMaxEnt) { S.toobig += nr; return; }
+        int p = 0, last_t = -1;
+        for (int64_t j = 0; j < NE; ++j) {   // routing order: the tokens appear in order, the reply row q = token q's
+            if (!mine(j)) continue;
+            const int t = (int) (j / K);
+            R.ent_expert[p] = ids[j];
+            R.ent_tok[p] = t;
+            R.ent_w[p] = w[j];
+            ++p;
+            cl.pc_j[(size_t) j] = 1;
+            if (t != last_t) { cl.first_j.push_back((int32_t) j); last_t = t; }
+        }
+        std::memcpy(R.x, x, (size_t) n * (size_t) H * 4);
+        R.layer = (int32_t) layer;
+        R.nt = n;
+        R.n_ent = (int32_t) nr;
+        R.has_w = 1;
+        R.req.store(++sh.n, std::memory_order_release);
+    } else {
+        if (!sh.c || sh.c->lim_tok <= 0) { S.absent += nr; return; }
+        Ds41RemoteChunk& C = *sh.c;
+        if (C.done.load(std::memory_order_acquire) != sh.cn) { S.busy += nr; return; }
+        if (n > C.lim_tok || nr > C.lim_ent || n > C.cap_tok || nr > C.cap_ent) { S.toobig += nr; return; }
+        // sorted by (class, expert): the helper cuts them into contiguous pieces of its slab
+        std::vector<int32_t> cnt((size_t) NX, 0), eo;
+        for (int64_t j = 0; j < NE; ++j) if (mine(j)) ++cnt[(size_t) ids[j]];
+        for (int64_t e = 0; e < NX; ++e) if (cnt[(size_t) e]) eo.push_back((int32_t) e);
+        std::stable_sort(eo.begin(), eo.end(), [&](int32_t a, int32_t b) { return im.g.cls(layer, a) < im.g.cls(layer, b); });
+        std::vector<int32_t> first((size_t) NX, 0), rrow((size_t) nr);
+        int32_t at = 0;
+        for (int32_t e : eo) { first[(size_t) e] = at; at += cnt[(size_t) e]; }
+        int32_t* ee = C.ent_expert();
+        int32_t* et = C.ent_tok();
+        float* ew = C.ent_w();
+        for (int64_t j = 0; j < NE; ++j) {
+            if (!mine(j)) continue;
+            const int32_t q = first[(size_t) ids[j]]++;
+            ee[q] = ids[j];
+            et[q] = (int32_t) (j / K);
+            ew[q] = w[j];
+            rrow[(size_t) q] = (int32_t) j;
+            cl.pc_j[(size_t) j] = 1;
+        }
+        std::vector<char> seen((size_t) n, 0);   // the reply: one row per token, in the order the sorted entries meet them
+        for (int64_t q = 0; q < nr; ++q)
+            if (!seen[(size_t) et[q]]) { seen[(size_t) et[q]] = 1; cl.first_j.push_back(rrow[(size_t) q]); }
+        const size_t total = (size_t) n * (size_t) H * 4;   // the rows: a few threads (a 12288-row chunk is 250 MB)
+        const int nth = total > ((size_t) 16 << 20) ? 4 : 1;
+        std::vector<std::thread> th;
+        for (int q = 1; q < nth; ++q)
+            th.emplace_back([&, q]() {
+                const size_t a = total * q / nth, b = total * (q + 1) / nth;
+                std::memcpy((uint8_t*) C.x() + a, (const uint8_t*) x + a, b - a);
+            });
+        std::memcpy(C.x(), x, total / nth);
+        for (auto& t : th) t.join();
+        C.layer = (int32_t) layer;
+        C.n = n;
+        C.n_ent = (int32_t) nr;
+        C.req.store(++sh.cn, std::memory_order_release);
+    }
+    cl.posted = true;
+    cl.seq = ++sh.seq;
+    cl.layer = layer;
+    cl.nt = n;
+    cl.nr = (int) nr;
+    cl.t_post = now_ms();
+    S.posted += nr;
+    ++S.calls_posted;
+}
+
+/// At the sum of the call that posted: waits for the reply until the deadline.  True = row q of the segment's out is
+/// the helper's weighted sum of token q's entries, to stand in for the rows of first_j[q] (weight 1) and the token's
+/// other helper entries (weight 0).
+bool shadow_collect(Ds41MoeImpl& im, int64_t layer, int n, bool chunk) {
+    Shadow& sh = *im.gpu->shadow;
+    Shadow::Call& cl = sh.call;
+    if (!cl.posted || cl.collected || cl.chunk != chunk || cl.layer != layer || cl.nt != n) return false;
+    cl.collected = true;
+    Shadow::Stat& S = sh.st[chunk ? 1 : 0];
+    const std::atomic<int64_t>& done = chunk ? sh.c->done : sh.s->done;
+    const int64_t want = chunk ? sh.cn : sh.n;
+    const double dl = cl.t_post + (chunk ? sh.chunk_deadline_ms : sh.deadline_ms), t0 = now_ms();
+    bool got = false;
+    for (;;) {
+        got = done.load(std::memory_order_acquire) == want;
+        if (got || now_ms() >= dl) break;
+        ds41_remote_pause();
+    }
+    S.wait_ms += now_ms() - t0;
+    if (!got) { S.late += cl.nr; return false; }
+    const int32_t status = chunk ? sh.c->status.load(std::memory_order_relaxed) : sh.s->status.load(std::memory_order_relaxed);
+    const int32_t n_out = chunk ? sh.c->n_out : sh.s->n_out;
+    if (status != 0 || n_out != (int32_t) cl.first_j.size()) {
+        // transient: the link went, the helper timed out, its metadata (3) or staging slots (5) ran short this once
+        if (status == kDs41RemoteAbandoned || status == kDs41RemoteTimeout || status == 3 || status == 5) { S.late += cl.nr; return false; }
+        S.failed += cl.nr;
+        sh.failed = true;   // until the next connection: it would fail again
+        std::fprintf(stderr, "ds41_moe: shadow: the helper failed a %s (status %d, layer %lld, %d rows for %zu tokens) - "
+                             "the engine computes alone until it reconnects\n", chunk ? "prompt chunk" : "request", (int) status,
+                     (long long) layer, (int) n_out, cl.first_j.size());
+        return false;
+    }
+    cl.arrived = true;
+    S.replaced += cl.nr;
+    ++S.calls_replaced;
+    return true;
+}
+
 /// A tier call's remote share: the remote entries leave `ids`/`w` (pointed, with weight 0, at a non-remote expert the
 /// TOKEN does not route to - one the call already uses, else a layer proxy - so the call computes a row nobody adds
 /// and no (token, expert) pair repeats: the CPU pool's jobs hold at most MAXT tokens) and run on the card meanwhile; the
@@ -2089,6 +2420,7 @@ struct RemoteScope {
     Ds41MoeImpl& im;
     bool on = false;
     int n = 0;
+    int64_t sh_seq = 0;   ///< STRATA_DS41_REMOTE_SHADOW: the shadow call this job split its sums for (0 = none)
     float* out = nullptr;
     void* out_dev = nullptr;
     std::vector<int32_t> ids;
@@ -2143,6 +2475,18 @@ struct RemoteScope {
             ck(cudaMemcpy(r.h_xd, x_dev, (size_t) H * 4, cudaMemcpyDeviceToHost), "remote: x d2h");
             x = r.h_xd;
         }
+        // STRATA_DS41_REMOTE_SHADOW: this call's entries are out to the shadow helper - the card sums its rows both ways
+        const Shadow* shp = im.gpu ? im.gpu->shadow.get() : nullptr;
+        const bool split = shp && shp->call.posted && shp->call.layer == layer && shp->call.nt == n && !r.bf16_out &&
+                           (int64_t) shp->call.pc_j.size() == NE;
+        if (split) {
+            sh_seq = shp->call.seq;
+            if (n > r.h_out2_tok) {
+                if (r.h_out2) cudaFreeHost(r.h_out2);
+                ck(cudaHostAlloc((void**) &r.h_out2, (size_t) n * (size_t) H * 4, cudaHostAllocPortable), "remote: h_out2");
+                r.h_out2_tok = n;
+            }
+        }
         {
             std::lock_guard<std::mutex> lk(r.mu);
             r.j_layer = layer;
@@ -2150,6 +2494,8 @@ struct RemoteScope {
             r.j_ids.assign(ids_io, ids_io + NE);
             r.j_w.assign(w_io, w_io + NE);
             r.j_x = x;
+            if (split) r.j_pc = shp->call.pc_j;
+            else r.j_pc.clear();
             r.pending = true;
         }
         r.cv.notify_all();
@@ -2180,10 +2526,13 @@ struct RemoteScope {
         const size_t H = (size_t) im.g.n_embd, m = (size_t) r.c_n;
         r.p_tok += n;
         r.p_ctok += r.c_n;
+        // STRATA_DS41_REMOTE_SHADOW: the shadow helper's reply stood in for its entries - add the rest only
+        const Shadow* shp = im.gpu ? im.gpu->shadow.get() : nullptr;
+        const float* hsum = (sh_seq && shp && shp->call.seq == sh_seq && shp->call.arrived) ? r.h_out2 : r.h_out;
         if (out)
             for (size_t i = 0; i < m; ++i) {
                 float* o = out + (size_t) r.c_tok[i] * H;
-                const float* s = r.h_out + i * H;
+                const float* s = hsum + i * H;
                 for (size_t c = 0; c < H; ++c) o[c] += s[c];
             }
         if (out_dev && m > 0) {
@@ -2193,7 +2542,7 @@ struct RemoteScope {
                 ck(cudaMalloc(&r.g_add, (size_t) n * H * 4), "remote: g_add");
                 r.g_add_tok = n;
             }
-            ck(cudaMemcpyAsync(r.g_add, r.h_out, m * H * 4, cudaMemcpyHostToDevice, gp.s), "remote: rows h2d");
+            ck(cudaMemcpyAsync(r.g_add, hsum, m * H * 4, cudaMemcpyHostToDevice, gp.s), "remote: rows h2d");
             if (m == (size_t) n) {   // every token shipped: rows in token order
                 ds41_add_f32((float*) out_dev, (const float*) r.g_add, m * H, gp.s);
             } else {
@@ -3104,7 +3453,19 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
     ck(cudaMallocHost(&gp.h_parts, (size_t) kMaxEnt * H4), "h_parts");
     ck(cudaMalloc(&gp.d_meta, kMetaBytes), "d_meta");
     ck(cudaMallocHost((void**) &gp.h_meta, kMetaBytes), "h_meta");
-    if (const char* rn = std::getenv("STRATA_DS41_REMOTE")) {
+    const char* shadow_env = std::getenv("STRATA_DS41_REMOTE_SHADOW");
+    if (const char* rn = std::getenv("STRATA_DS41_REMOTE"); rn && shadow_env && shadow_env[0] == '1') {
+        // the shadow helper: nothing is opened here (the engine starts and runs without it; see Shadow)
+        std::unique_ptr<Shadow> sh(new Shadow());
+        sh->name = rn;
+        if (const char* v = std::getenv("STRATA_DS41_REMOTE_DEADLINE_US")) sh->deadline_ms = std::atof(v) / 1000.0;
+        if (const char* v = std::getenv("STRATA_DS41_REMOTE_CHUNK_DEADLINE_MS")) sh->chunk_deadline_ms = std::atof(v);
+        if (const char* v = std::getenv("STRATA_DS41_REMOTE_STALE_MS")) sh->stale_ms = std::atof(v);
+        std::fprintf(stderr, "ds41_moe: STRATA_DS41_REMOTE=%s shadow mode: the engine computes every expert; the helper's sums "
+                             "replace its set's rows when they come in time (decode %.0f us, prompt chunks %.0f ms after the post)\n",
+                     rn, sh->deadline_ms * 1000.0, sh->chunk_deadline_ms);
+        gp.shadow = std::move(sh);
+    } else if (const char* rn = std::getenv("STRATA_DS41_REMOTE")) {
         std::unique_ptr<Remote> r(new Remote());
         std::string e2;
         if (!r->map.open(rn, false, e2)) {
@@ -7013,6 +7374,14 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             r.wait_max = 0;
         }
     }
+    // STRATA_DS41_REMOTE_SHADOW: the helper's per-token sums, if they came in time (row q stands for token q's helper
+    // entries: it goes into the row of the first of them with weight 1, the others weigh 0)
+    const bool sh_in = gp.shadow && shadow_collect(im, layer, nt, false);
+    int32_t sh_row[kMaxEnt];   // routing index -> the reply row it takes (-1: none)
+    if (sh_in) {
+        for (int j = 0; j < NE; ++j) sh_row[j] = -1;
+        for (size_t q = 0; q < gp.shadow->call.first_j.size(); ++q) sh_row[gp.shadow->call.first_j[q]] = (int32_t) q;
+    }
     const float* rout = gp.remote ? gp.remote->s->out : nullptr;
     if (out_dev) {
         // the helper's rows into their routing-index rows of d_parts, straight from the (registered) segment; the
@@ -7031,11 +7400,21 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             ck(cudaMemcpyAsync((float*) gp.d_parts + (size_t) j * (size_t) H, hrow, (size_t) H * 4, cudaMemcpyHostToDevice,
                                gp.s), "cpu row h2d");
         }
+        if (sh_in) {   // after the pool's rows: these copies overwrite the first helper entry's row of each token
+            const Shadow& sh = *gp.shadow;
+            const float* srow = sh.s->out;
+            for (size_t q = 0; q < sh.call.first_j.size(); ++q)
+                ck(cudaMemcpyAsync((float*) gp.d_parts + (size_t) sh.call.first_j[q] * (size_t) H, srow + q * (size_t) H,
+                                   (size_t) H * 4, cudaMemcpyHostToDevice, gp.s), "shadow row h2d");
+        }
         const size_t o_w = 0;   // [0, kMetaW): the pass's weights (NE <= kMaxEnt floats); the launches' metadata sits above
         static_assert(sizeof(float) * kMaxEnt <= 1024, "the weights must fit below kMetaW");
         std::memcpy(gp.h_meta + o_w, w, sizeof(float) * (size_t) NE);
         if (im.fdef.on)   // the deferred entries are left out here (weight 0: their rows are never read)
             for (int i = 0; i < im.fdef.nent; ++i) ((float*) (gp.h_meta + o_w))[im.fdef.ent_j[i]] = 0.0f;
+        if (sh_in)
+            for (int j = 0; j < NE; ++j)
+                if (gp.shadow->call.pc_j[(size_t) j]) ((float*) (gp.h_meta + o_w))[j] = sh_row[j] >= 0 ? 1.0f : 0.0f;
         ck(cudaMemcpyAsync((uint8_t*) gp.d_meta + o_w, gp.h_meta + o_w, sizeof(float) * (size_t) NE, cudaMemcpyHostToDevice,
                            gp.s), "sum weights");
         for (int t = 0; t < nt; ++t)
@@ -7108,6 +7487,10 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
                 double acc = 0;
                 for (int64_t k = 0; k < K; ++k) {
                     const int j = t * (int) K + (int) k;
+                    if (sh_in && gp.shadow->call.pc_j[(size_t) j]) {   // STRATA_DS41_REMOTE_SHADOW: the helper's sum
+                        if (sh_row[j] >= 0) acc += (double) gp.shadow->s->out[(size_t) sh_row[j] * (size_t) H + (size_t) i];
+                        continue;
+                    }
                     if (cls[ent_u[j]] == REMOTE && rrow_of[j] < 0) continue;   // weight 0: not sent
                     const float* p = cls[ent_u[j]] == CPU ? im.parts_n.data() + (size_t) j * H
                                    : cls[ent_u[j]] == REMOTE ? rout + (size_t) rrow_of[j] * (size_t) H
@@ -8569,6 +8952,24 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     if (gp.ccpu && gp.ccpu->pending && !chunk_cpu_collect(im)) return false;
     // ---- outputs: the top-k mix on the card, n rows back ----
     const float* wsum = (gp.rchunk && gp.rchunk->sums) ? gp.rchunk->w2.data() : w;   // remote per-token sums: weight 1 / 0
+    // STRATA_DS41_REMOTE_SHADOW: the helper's per-token sums, if they came in time, into each token's first helper
+    // entry's row (weight 1; its other helper entries weigh 0).  After the CPU share's scatter: these rows win.
+    if (gp.shadow && shadow_collect(im, layer, n, true)) {
+        Shadow& sh = *gp.shadow;
+        const int nq = (int) sh.call.first_j.size();
+        if (nq > sh.d_rows_cap) {
+            if (sh.d_rows) cudaFree(sh.d_rows);
+            sh.d_rows_cap = std::max<int64_t>(nq, 4096);
+            ck(cudaMalloc(&sh.d_rows, sizeof(int32_t) * (size_t) sh.d_rows_cap), "shadow rows");
+        }
+        ck(cudaMemcpyAsync(sh.d_rows, sh.call.first_j.data(), sizeof(int32_t) * (size_t) nq, cudaMemcpyHostToDevice, gp.s), "shadow rows");
+        strata::kernels::scatter_rows_f32(sh.c_out_dev, (float*) gp.c_parts, sh.d_rows, nq, im.g.n_embd, gp.s);
+        sh.w2.assign(wsum, wsum + NE);
+        for (int64_t j = 0; j < NE; ++j)
+            if (sh.call.pc_j[(size_t) j]) sh.w2[(size_t) j] = 0.0f;
+        for (int q = 0; q < nq; ++q) sh.w2[(size_t) sh.call.first_j[(size_t) q]] = 1.0f;
+        wsum = sh.w2.data();
+    }
     ck(cudaMemcpyAsync(gp.c_w, wsum, sizeof(float) * (size_t) NE, cudaMemcpyHostToDevice, gp.s), "c_w");
     strata::kernels::weighted_rows_sum((const float*) gp.c_parts, (const float*) gp.c_w, (int) K, H, n,
                                        wide ? (float*) out_dev : (float*) gp.c_out, gp.s);   // wide: the sums in place
@@ -8980,6 +9381,9 @@ void Ds41MoeTier::set_after_gpu(std::function<void()> f) { im_->after_gpu = std:
 bool Ds41MoeTier::run_multi(int64_t layer, int nt, const int32_t* ids, const float* w, const float* x, float* out) {
     if (!im_->inited || !im_->pool) return false;
     if (!ids || !w || !x || !out || nt < 1 || nt > kMaxTok) return false;
+#if defined(DS4_MOE_CUDA)
+    if (im_->gpu && im_->gpu->shadow && !im_->cfg.cpu_only) shadow_post(*im_, layer, nt, ids, w, x, false);   // before RemoteScope
+#endif
     RemoteScope rs(*im_, layer, nt, ids, w, x, nullptr, out, nullptr);
     rebal_count(*im_, layer, ids, (int64_t) nt * im_->g.top_k);
     if (!im_->g.routed(layer)) return false;
@@ -9020,6 +9424,9 @@ void Ds41MoeTier::device_sync() {
 bool Ds41MoeTier::run_multi_to_dev(int64_t layer, int nt, const int32_t* ids, const float* w, const float* x, void* out_dev) {
     if (!im_->inited || !im_->pool) return false;
     if (!ids || !w || !x || !out_dev || nt < 1 || nt > kMaxTok) return false;
+#if defined(DS4_MOE_CUDA)
+    if (im_->gpu && im_->gpu->shadow && !im_->cfg.cpu_only) shadow_post(*im_, layer, nt, ids, w, x, false);   // before RemoteScope
+#endif
     RemoteScope rs(*im_, layer, nt, ids, w, x, nullptr, nullptr, out_dev);
     rebal_count(*im_, layer, ids, (int64_t) nt * im_->g.top_k);
     if (!im_->g.routed(layer)) return false;
@@ -9403,6 +9810,9 @@ void Ds41MoeTier::release_chunk() {
 bool Ds41MoeTier::run_chunk(int64_t layer, int n, const int32_t* ids, const float* w, const float* x, float* out) {
     if (!im_->inited || !ids || !w || !x || !out || n < 1) return false;
     if (!im_->g.routed(layer)) return false;
+#if defined(DS4_MOE_CUDA)
+    if (im_->gpu && im_->gpu->shadow && !im_->cfg.cpu_only) shadow_post(*im_, layer, n, ids, w, x, true);   // before RemoteScope
+#endif
     RemoteScope rs(*im_, layer, n, ids, w, x, nullptr, out, nullptr);
 #if defined(DS4_MOE_CUDA)
     if (im_->gpu && !im_->cfg.cpu_only) return chunk_classes(*im_, layer, n, ids, w, x, out, nullptr);
@@ -9417,6 +9827,9 @@ bool Ds41MoeTier::run_chunk(int64_t layer, int n, const int32_t* ids, const floa
 bool Ds41MoeTier::run_chunk_dev(int64_t layer, int n, const int32_t* ids, const float* w, const float* x, void* out_dev) {
     if (!im_->inited || !ids || !w || !x || !out_dev || n < 1) return false;
     if (!im_->g.routed(layer)) return false;
+#if defined(DS4_MOE_CUDA)
+    if (im_->gpu && im_->gpu->shadow && !im_->cfg.cpu_only) shadow_post(*im_, layer, n, ids, w, x, true);   // before RemoteScope
+#endif
     RemoteScope rs(*im_, layer, n, ids, w, x, nullptr, nullptr, out_dev);
 #if defined(DS4_MOE_CUDA)
     if (im_->gpu && !im_->cfg.cpu_only) return chunk_classes(*im_, layer, n, ids, w, x, nullptr, out_dev);
@@ -9768,6 +10181,37 @@ void Ds41MoeTier::lru_stat_report(const char* tag) {
     g_lst = LruStat{};
 #else
     (void) tag;
+#endif
+}
+
+std::string Ds41MoeTier::shadow_report(bool reset) {
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->gpu || !im_->gpu->shadow) return std::string();
+    Shadow& sh = *im_->gpu->shadow;
+    const bool up = sh.s && sh.s->instance == sh.inst && sh.s->ready.load() == 1 &&
+                    (double) (ds41_mono_ms() - sh.s->beat_ms.load()) < sh.stale_ms;
+    char b[768];
+    std::snprintf(b, sizeof(b), "shadow: helper %s (%lld connections)", up ? "up" : "down", (long long) sh.conns);
+    std::string out = b;
+    for (int k = 0; k < 2; ++k) {
+        Shadow::Stat& S = sh.st[k];
+        if (S.calls > 0) {
+            std::snprintf(b, sizeof(b), "; %s: %lld refs to its set, %lld posted, %lld replaced (%.1f%%), %lld late, %lld absent, "
+                                        "%lld busy, %lld too big, %lld failed, %lld off; calls %lld posted / %lld replaced of %lld; "
+                                        "waited %.1f ms (%.3f ms per posted call)",
+                          k ? "prompt" : "decode", (long long) S.refs, (long long) S.posted, (long long) S.replaced,
+                          S.refs ? 100.0 * (double) S.replaced / (double) S.refs : 0.0, (long long) S.late, (long long) S.absent,
+                          (long long) S.busy, (long long) S.toobig, (long long) S.failed, (long long) S.off,
+                          (long long) S.calls_posted, (long long) S.calls_replaced, (long long) S.calls, S.wait_ms,
+                          S.calls_posted ? S.wait_ms / (double) S.calls_posted : 0.0);
+            out += b;
+        }
+        if (reset) S = Shadow::Stat();
+    }
+    return out;
+#else
+    (void) reset;
+    return std::string();
 #endif
 }
 

@@ -557,6 +557,9 @@ public:
     void reset_stats();
     /// STRATA_LRU_STAT=1 (diagnostic): print the vram_lru promotions' host waits since the last report, then reset
     void lru_stat_report(const char* tag);
+    /// STRATA_DS41_REMOTE_SHADOW: the helper's share since the last reset (references to its set, posted, replaced in
+    /// time, late, not posted because it was absent / busy / too big), "" without the shadow helper
+    std::string shadow_report(bool reset);
     void add_stats(const Ds41MoeStats& s);
 
     const Ds41MoeGeom& geom() const;

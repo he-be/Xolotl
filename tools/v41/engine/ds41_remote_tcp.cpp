@@ -73,13 +73,20 @@ namespace {
 
 struct Hello {
     uint32_t magic = 0x44533454;   // "DS4T"
-    uint32_t version = 2;
+    uint32_t version = 3;          // 3: kind 3 (ping), kind 1 with pad = 1 (weights up, per-token sums back)
     int64_t n_layers = 0, n_experts = 0, n_embd = 0, held = 0, held_bytes = 0;
     int32_t f16 = 0, pad = 0;
     int64_t cap_tok = 0, cap_ent = 0;   // the helper's prompt-chunk segment (0 = none)
 };
-struct Req { int32_t kind, layer, nt, n_ent, f16, pad; };    // kind 1 = a layer call (nt rows), 2 = a prompt chunk (nt = rows)
+// kind 1 = a layer call (nt rows; pad 1 = ent_w follows ent_tok, the reply is one weighted sum per token),
+// 2 = a prompt chunk (nt = rows), 3 = ping (version 3: Rep status 0 = the helper is serving)
+struct Req { int32_t kind, layer, nt, n_ent, f16, pad; };
 struct Rep { int32_t status, n_ent, f16, pad; };
+
+/// the helper's heartbeat: it serves and has shown life lately (a helper that died leaves ready = 1 behind)
+static bool helper_alive(const Ds41RemoteShm& S, double stale_ms) {
+    return S.ready.load(std::memory_order_acquire) == 1 && (double) (ds41_mono_ms() - S.beat_ms.load(std::memory_order_relaxed)) < stale_ms;
+}
 
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -235,6 +242,9 @@ void to_f32(const uint16_t* h, float* f, size_t n) {
 
 struct Args {
     bool helper_side = false, engine_side = false, f16 = false, chunk_f32 = false, no_chunk = false, no_sums = false;
+    bool persist = false;            // engine side: the shadow engine's bridge (see engine_side_persist)
+    int64_t chunk_cap_tok = 12288;   // --persist: the prompt-chunk segment's rows (the helper may take fewer: lim_tok)
+    double ping_ms = 300, dead_ms = 2500;   // --persist: ping when idle this long; no answer in dead_ms = the PC is gone
     std::string name = "ds41_remote", connect;
     int listen = 0;
 };
@@ -251,9 +261,26 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--chunk-f32") a.chunk_f32 = true;   // prompt-chunk rows as f32 (default f16: half the bytes)
         else if (k == "--no-sums") a.no_sums = true;   // engine side: the old reply (one row per entry) instead of per-token sums
         else if (k == "--no-chunk") a.no_chunk = true;     // do not carry the prompt-chunk segment
+        else if (k == "--persist") a.persist = true;
+        else if (k == "--chunk-cap") a.chunk_cap_tok = std::atoll(next().c_str());
+        else if (k == "--ping-ms") a.ping_ms = std::atof(next().c_str());
+        else if (k == "--dead-ms") a.dead_ms = std::atof(next().c_str());
         else { std::fprintf(stderr, "ds41_remote_tcp: unknown argument %s\n", k.c_str()); return false; }
     }
-    return a.helper_side != a.engine_side && (a.listen > 0) != !a.connect.empty();
+    return a.helper_side != a.engine_side && (a.listen > 0) != !a.connect.empty() && !(a.persist && (!a.engine_side || a.no_sums));
+}
+
+/// SO_RCVTIMEO / SO_SNDTIMEO: a peer that vanished (power, BSOD: no FIN) fails the next recv / send instead of hanging it
+void set_timeouts(sock_t s, int ms) {
+#ifdef _WIN32
+    DWORD t = (DWORD) ms;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*) &t, sizeof(t));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*) &t, sizeof(t));
+#else
+    timeval tv{ms / 1000, (ms % 1000) * 1000};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
 }
 
 // spin on an atomic until it differs from `last`, or stop is set; tight for kSpinMs after the last event, then short naps
@@ -329,135 +356,170 @@ sock_t open_link(const Args& a) {
 }
 
 // ---- helper side -----------------------------------------------------------------------------------------------
+// Serves one engine at a time.  A helper that stops (exits, hangs, or its heartbeat goes stale) ends the link: the
+// engine side sees the peer go and computes alone; this side then waits for a helper again and reconnects.
 int helper_side(const Args& a) {
-    std::string err;
-    Ds41RemoteMap map;
-    // the helper creates the segment; wait for it (it may still be loading) then for ready
-    for (;;) {
-        if (map.open(a.name, false, err, sizeof(Ds41RemoteShm))) break;
-        std::fprintf(stderr, "ds41_remote_tcp: %s - waiting for ds41_helper\n", err.c_str());
-        std::this_thread::sleep_for(std::chrono::seconds(5));
-    }
-    Ds41RemoteShm& S = *map.shm();
-    while (S.ready.load(std::memory_order_acquire) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    if (S.ready.load() != 1) { std::fprintf(stderr, "ds41_remote_tcp: the helper failed (ready=%d)\n", (int) S.ready.load()); return 1; }
-    const int64_t H = S.n_embd, NP = S.n_layers * S.n_experts;
-    std::fprintf(stderr, "ds41_remote_tcp: helper holds %lld experts (%.2f GiB), %lld layers x %lld experts, n_embd %lld\n",
-                 (long long) S.held, S.held_bytes / 1073741824.0, (long long) S.n_layers, (long long) S.n_experts, (long long) H);
-    // the helper's prompt-chunk segment (its --chunk-tok > 0)
-    Ds41RemoteMap cmap;
-    Ds41RemoteChunk* C = nullptr;
-    if (!a.no_chunk && cmap.open(a.name + "_chunk", false, err, 0)) {
-        C = (Ds41RemoteChunk*) cmap.data();
-        if (C->magic != Ds41RemoteChunk::kMagic || C->n_embd != H) { std::fprintf(stderr, "ds41_remote_tcp: the chunk segment does not match - not carried\n"); C = nullptr; }
-        else std::fprintf(stderr, "ds41_remote_tcp: prompt chunks too (up to %lld rows, %lld entries)\n", (long long) C->cap_tok, (long long) C->cap_ent);
-    }
-    std::vector<uint16_t> ch16;
-    std::vector<uint8_t> creq;
+    static const double kHelperStaleMs = 5000.0;   // the helper beats every ~100 ms when idle; a long chunk holds it longer
+    static const double kDecodeTimeoutMs = 3000.0, kChunkTimeoutMs = 60000.0;
+    std::vector<uint16_t> ch16, h16;
+    std::vector<uint8_t> creq, reqbuf;
     std::vector<float> csum;
-
-    std::vector<uint16_t> h16((size_t) std::max(Ds41RemoteShm::kMaxTok, Ds41RemoteShm::kMaxEnt) * (size_t) H);
-    std::vector<uint8_t> reqbuf;
-    int64_t last = S.done.load();
     for (;;) {
-        sock_t c = open_link(a);
-        if (c == SOCK_BAD) return 1;
-        Hello hl;
-        hl.n_layers = S.n_layers; hl.n_experts = S.n_experts; hl.n_embd = H; hl.held = S.held; hl.held_bytes = S.held_bytes;
-        hl.f16 = a.f16 ? 1 : 0;
-        hl.cap_tok = C ? C->cap_tok : 0;
-        hl.cap_ent = C ? C->cap_ent : 0;
-        if (!send_all(c, &hl, sizeof(hl)) || !send_all(c, S.holds, (size_t) NP)) { sock_close(c); continue; }
-        int64_t served = 0;
-        double busy = 0, t0 = now_ms();
+        std::string err;
+        Ds41RemoteMap map;
+        // the helper creates the segment; wait for it (it may still be loading) then for ready and a fresh heartbeat
         for (;;) {
-            Req rq;
-            if (!recv_all(c, &rq, sizeof(rq))) break;
-            if (rq.layer < 0) break;   // engine says goodbye
-            if (rq.kind == 2) {   // ---- a prompt chunk: into the helper's chunk segment, wait, rows (or per-token sums) back ----
-                if (!C || rq.nt <= 0 || rq.nt > C->cap_tok || rq.n_ent <= 0 || rq.n_ent > C->cap_ent) {
-                    std::fprintf(stderr, "ds41_remote_tcp: bad chunk request (rows %d entries %d)\n", rq.nt, rq.n_ent);
+            if (map.open(a.name, false, err, sizeof(Ds41RemoteShm))) {
+                const Ds41RemoteShm& S0 = *map.shm();
+                if (S0.magic == Ds41RemoteShm::kMagic && S0.version == Ds41RemoteShm::kVersion && helper_alive(S0, kHelperStaleMs)) break;
+                if (S0.ready.load() == -1) std::fprintf(stderr, "ds41_remote_tcp: the helper failed (ready=-1) - waiting for a new one\n");
+                map.close();
+            } else {
+                std::fprintf(stderr, "ds41_remote_tcp: %s - waiting for ds41_helper\n", err.c_str());
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+        Ds41RemoteShm& S = *map.shm();
+        const int64_t H = S.n_embd, NP = S.n_layers * S.n_experts;
+        std::fprintf(stderr, "ds41_remote_tcp: helper holds %lld experts (%.2f GiB), %lld layers x %lld experts, n_embd %lld\n",
+                     (long long) S.held, S.held_bytes / 1073741824.0, (long long) S.n_layers, (long long) S.n_experts, (long long) H);
+        // the helper's prompt-chunk segment (its --chunk-tok > 0)
+        Ds41RemoteMap cmap;
+        Ds41RemoteChunk* C = nullptr;
+        if (!a.no_chunk && cmap.open(a.name + "_chunk", false, err, 0)) {
+            C = (Ds41RemoteChunk*) cmap.data();
+            if (C->magic != Ds41RemoteChunk::kMagic || C->n_embd != H) { std::fprintf(stderr, "ds41_remote_tcp: the chunk segment does not match - not carried\n"); C = nullptr; }
+            else std::fprintf(stderr, "ds41_remote_tcp: prompt chunks too (up to %lld rows, %lld entries)\n", (long long) C->cap_tok, (long long) C->cap_ent);
+        }
+        h16.resize((size_t) std::max(Ds41RemoteShm::kMaxTok, Ds41RemoteShm::kMaxEnt) * (size_t) H);
+        bool helper_gone = false;
+        while (!helper_gone) {
+            sock_t c = open_link(a);
+            if (c == SOCK_BAD) return 1;
+            if (!helper_alive(S, kHelperStaleMs)) { sock_close(c); helper_gone = true; break; }
+            Hello hl;
+            hl.n_layers = S.n_layers; hl.n_experts = S.n_experts; hl.n_embd = H; hl.held = S.held; hl.held_bytes = S.held_bytes;
+            hl.f16 = a.f16 ? 1 : 0;
+            hl.cap_tok = C ? C->cap_tok : 0;
+            hl.cap_ent = C ? C->cap_ent : 0;
+            if (!send_all(c, &hl, sizeof(hl)) || !send_all(c, S.holds, (size_t) NP)) { sock_close(c); continue; }
+            int64_t served = 0;
+            double busy = 0, t0 = now_ms();
+            // wait for the helper to finish request `r` of `done`; false = it did not in `ms` (or it is gone)
+            auto wait_done = [&](const std::atomic<int64_t>& done, int64_t r, double ms) {
+                const double tw = now_ms();
+                double ev = tw;
+                for (;;) {
+                    if (done.load(std::memory_order_acquire) == r) return true;
+                    if (now_ms() - tw > ms || S.ready.load(std::memory_order_relaxed) != 1) return false;
+                    if (now_ms() - ev > kSpinMs) std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    else ds41_remote_pause();
+                }
+            };
+            for (;;) {
+                Req rq;
+                if (!recv_all(c, &rq, sizeof(rq))) break;
+                if (rq.layer < 0 && rq.kind != 3) break;   // engine says goodbye
+                if (rq.kind == 3) {   // ---- ping (version 3): is the helper still there ----
+                    const bool up = helper_alive(S, kHelperStaleMs);
+                    Rep rp{up ? 0 : 1, 0, 0, 0};
+                    if (!send_all(c, &rp, sizeof(rp))) break;
+                    if (!up) { std::fprintf(stderr, "ds41_remote_tcp: the helper stopped beating - link closed\n"); helper_gone = true; break; }
+                    continue;
+                }
+                if (rq.kind == 2) {   // ---- a prompt chunk: into the helper's chunk segment, wait, rows (or per-token sums) back ----
+                    if (!C || rq.nt <= 0 || rq.nt > C->cap_tok || rq.n_ent <= 0 || rq.n_ent > C->cap_ent) {
+                        std::fprintf(stderr, "ds41_remote_tcp: bad chunk request (rows %d entries %d)\n", rq.nt, rq.n_ent);
+                        break;
+                    }
+                    const bool sums = rq.pad == 1;   // the request carries the weights: reply with one weighted row per token
+                    const size_t eb = (size_t) rq.n_ent * (sums ? 12 : 8);
+                    const size_t xb = rq.f16 ? (size_t) rq.nt * H * 2 : (size_t) rq.nt * H * 4;
+                    creq.resize(eb + xb);
+                    if (!recv_all(c, creq.data(), creq.size())) break;
+                    const double tr = now_ms();
+                    std::memcpy(C->ent_expert(), creq.data(), (size_t) rq.n_ent * 4);
+                    std::memcpy(C->ent_tok(), creq.data() + (size_t) rq.n_ent * 4, (size_t) rq.n_ent * 4);
+                    const float* ew = sums ? (const float*) (creq.data() + (size_t) rq.n_ent * 8) : nullptr;
+                    if (rq.f16) to_f32((const uint16_t*) (creq.data() + eb), C->x(), (size_t) rq.nt * H);
+                    else std::memcpy(C->x(), creq.data() + eb, xb);
+                    C->layer = rq.layer; C->n = rq.nt; C->n_ent = rq.n_ent;
+                    const double ta = now_ms();
+                    const int64_t cr = C->req.load() + 1;
+                    C->req.store(cr, std::memory_order_release);
+                    const bool fin = wait_done(C->done, cr, kChunkTimeoutMs);
+                    int status = fin ? C->status.load(std::memory_order_relaxed) : (int) kDs41RemoteTimeout, nout = rq.n_ent;
+                    const double tb = now_ms();
+                    double ts = tb;
+                    if (sums && status == 0) {
+                        nout = token_sums(C->ent_tok(), ew, C->out(), rq.n_ent, rq.nt, H, csum);
+                        if (nout < 0) { status = 7; nout = 0; }
+                        ts = now_ms();
+                    }
+                    Rep rp{status, nout, rq.f16, sums ? 1 : 0};
+                    double tc = ts;
+                    if (!send_all(c, &rp, sizeof(rp))) break;
+                    if (rp.status == 0) {
+                        const float* src = sums ? csum.data() : C->out();
+                        const size_t no = (size_t) nout * H;
+                        if (rq.f16) { ch16.resize(no); to_f16(src, ch16.data(), no); tc = now_ms(); if (!send_all(c, ch16.data(), no * 2)) break; }
+                        else if (!send_all(c, src, no * 4)) break;
+                    }
+                    if (rq.nt >= 1024)
+                        std::fprintf(stderr, "ds41_remote_tcp: chunk layer %d: %d rows, %d entries: rows in cvt %.0f ms, helper %.0f ms, sums %.0f ms (%d rows), out cvt %.0f + send %.0f ms\n", rq.layer, rq.nt,
+                                     rq.n_ent, ta - tr, tb - ta, ts - tb, nout, tc - ts, now_ms() - tc);
+                    if (!fin) { std::fprintf(stderr, "ds41_remote_tcp: the helper did not finish a prompt chunk in %.0f s - link closed\n", kChunkTimeoutMs / 1000.0); helper_gone = true; break; }
+                    continue;
+                }
+                if (rq.nt <= 0 || rq.nt > Ds41RemoteShm::kMaxTok || rq.n_ent <= 0 || rq.n_ent > Ds41RemoteShm::kMaxEnt) {
+                    std::fprintf(stderr, "ds41_remote_tcp: bad request (layer %d nt %d n_ent %d)\n", rq.layer, rq.nt, rq.n_ent);
                     break;
                 }
-                const bool sums = rq.pad == 1;   // the request carries the weights: reply with one weighted row per token
+                const bool sums = rq.pad == 1;   // version 3: the weights come along, one weighted row per token goes back
                 const size_t eb = (size_t) rq.n_ent * (sums ? 12 : 8);
                 const size_t xb = rq.f16 ? (size_t) rq.nt * H * 2 : (size_t) rq.nt * H * 4;
-                creq.resize(eb + xb);
-                if (!recv_all(c, creq.data(), creq.size())) break;
-                const double tr = now_ms();
-                std::memcpy(C->ent_expert(), creq.data(), (size_t) rq.n_ent * 4);
-                std::memcpy(C->ent_tok(), creq.data() + (size_t) rq.n_ent * 4, (size_t) rq.n_ent * 4);
-                const float* ew = sums ? (const float*) (creq.data() + (size_t) rq.n_ent * 8) : nullptr;
-                if (rq.f16) to_f32((const uint16_t*) (creq.data() + eb), C->x(), (size_t) rq.nt * H);
-                else std::memcpy(C->x(), creq.data() + eb, xb);
-                C->layer = rq.layer; C->n = rq.nt; C->n_ent = rq.n_ent;
+                reqbuf.resize(eb + xb);
+                if (!recv_all(c, reqbuf.data(), reqbuf.size())) break;
                 const double ta = now_ms();
-                const int64_t cr = C->req.load() + 1;
-                C->req.store(cr, std::memory_order_release);
-                double ev = now_ms();
-                wait_change([&] { return C->done.load(std::memory_order_acquire) == cr; }, nullptr, ev);
-                int status = C->status.load(std::memory_order_relaxed), nout = rq.n_ent;
-                const double tb = now_ms();
-                double ts = tb;
+                std::memcpy(S.ent_expert, reqbuf.data(), (size_t) rq.n_ent * 4);
+                std::memcpy(S.ent_tok, reqbuf.data() + (size_t) rq.n_ent * 4, (size_t) rq.n_ent * 4);
+                const float* ew = sums ? (const float*) (reqbuf.data() + (size_t) rq.n_ent * 8) : nullptr;
+                if (rq.f16) cvt_to_f32((const uint16_t*) (reqbuf.data() + eb), S.x, 0, (size_t) rq.nt * H);
+                else std::memcpy(S.x, reqbuf.data() + eb, xb);
+                S.layer = rq.layer; S.nt = rq.nt; S.n_ent = rq.n_ent; S.has_w = 0;
+                const int64_t r = S.req.load() + 1;
+                S.req.store(r, std::memory_order_release);
+                const bool fin = wait_done(S.done, r, kDecodeTimeoutMs);
+                int status = fin ? S.status.load(std::memory_order_relaxed) : (int) kDs41RemoteTimeout, nout = rq.n_ent;
+                const float* src = S.out;
                 if (sums && status == 0) {
-                    nout = token_sums(C->ent_tok(), ew, C->out(), rq.n_ent, rq.nt, H, csum);
+                    nout = token_sums(S.ent_tok, ew, S.out, rq.n_ent, rq.nt, H, csum);
                     if (nout < 0) { status = 7; nout = 0; }
-                    ts = now_ms();
+                    src = csum.data();
                 }
                 Rep rp{status, nout, rq.f16, sums ? 1 : 0};
-                double tc = ts;
+                const size_t no = (size_t) nout * (size_t) H;
+                busy += now_ms() - ta;
                 if (!send_all(c, &rp, sizeof(rp))) break;
-                if (rp.status == 0) {
-                    const float* src = sums ? csum.data() : C->out();
-                    const size_t no = (size_t) nout * H;
-                    if (rq.f16) { ch16.resize(no); to_f16(src, ch16.data(), no); tc = now_ms(); if (!send_all(c, ch16.data(), no * 2)) break; }
-                    else if (!send_all(c, src, no * 4)) break;
+                if (status == 0) {
+                    if (rq.f16) {
+                        if (h16.size() < no) h16.resize(no);
+                        cvt_to_f16(src, h16.data(), 0, no);
+                        if (!send_all(c, h16.data(), no * 2)) break;
+                    } else if (!send_all(c, src, no * 4)) break;
                 }
-                if (rq.nt >= 1024)
-                    std::fprintf(stderr, "ds41_remote_tcp: chunk layer %d: %d rows, %d entries: rows in cvt %.0f ms, helper %.0f ms, sums %.0f ms (%d rows), out cvt %.0f + send %.0f ms\n", rq.layer, rq.nt,
-                                 rq.n_ent, ta - tr, tb - ta, ts - tb, nout, tc - ts, now_ms() - tc);
-                continue;
+                if (!fin) { std::fprintf(stderr, "ds41_remote_tcp: the helper did not answer in %.0f ms - link closed\n", kDecodeTimeoutMs); helper_gone = true; break; }
+                if (++served % 20000 == 0) {
+                    std::fprintf(stderr, "ds41_remote_tcp: %lld requests, helper %.1f us each, %.1f req/s\n", (long long) served,
+                                 1000.0 * busy / 20000.0, 20000.0 * 1000.0 / (now_ms() - t0));
+                    busy = 0; t0 = now_ms();
+                }
             }
-            if (rq.nt <= 0 || rq.nt > Ds41RemoteShm::kMaxTok || rq.n_ent <= 0 || rq.n_ent > Ds41RemoteShm::kMaxEnt) {
-                std::fprintf(stderr, "ds41_remote_tcp: bad request (layer %d nt %d n_ent %d)\n", rq.layer, rq.nt, rq.n_ent);
-                break;
-            }
-            const size_t xb = rq.f16 ? (size_t) rq.nt * H * 2 : (size_t) rq.nt * H * 4;
-            reqbuf.resize((size_t) rq.n_ent * 8 + xb);
-            if (!recv_all(c, reqbuf.data(), reqbuf.size())) break;
-            const double ta = now_ms();
-            std::memcpy(S.ent_expert, reqbuf.data(), (size_t) rq.n_ent * 4);
-            std::memcpy(S.ent_tok, reqbuf.data() + (size_t) rq.n_ent * 4, (size_t) rq.n_ent * 4);
-            if (rq.f16) {
-                const uint16_t* h = (const uint16_t*) (reqbuf.data() + (size_t) rq.n_ent * 8);
-                for (size_t i = 0; i < (size_t) rq.nt * H; ++i) S.x[i] = f16_to_f32(h[i]);
-            } else std::memcpy(S.x, reqbuf.data() + (size_t) rq.n_ent * 8, xb);
-            S.layer = rq.layer; S.nt = rq.nt; S.n_ent = rq.n_ent;
-            const int64_t r = S.req.load() + 1;
-            S.req.store(r, std::memory_order_release);
-            double ev = now_ms();
-            wait_change([&] { return S.done.load(std::memory_order_acquire) == r; }, nullptr, ev);
-            last = r;
-            Rep rp{S.status.load(std::memory_order_relaxed), rq.n_ent, rq.f16, 0};
-            const size_t ob = rp.status == 0 ? (rq.f16 ? (size_t) rq.n_ent * H * 2 : (size_t) rq.n_ent * H * 4) : 0;
-            busy += now_ms() - ta;
-            if (!send_all(c, &rp, sizeof(rp))) break;
-            if (ob) {
-                if (rq.f16) {
-                    for (size_t i = 0; i < (size_t) rq.n_ent * H; ++i) h16[i] = f32_to_f16(S.out[i]);
-                    if (!send_all(c, h16.data(), ob)) break;
-                } else if (!send_all(c, S.out, ob)) break;
-            }
-            if (++served % 20000 == 0) {
-                std::fprintf(stderr, "ds41_remote_tcp: %lld requests, helper %.1f us each, %.1f req/s\n", (long long) served,
-                             1000.0 * busy / 20000.0, 20000.0 * 1000.0 / (now_ms() - t0));
-                busy = 0; t0 = now_ms();
-            }
+            sock_close(c);
+            std::fprintf(stderr, "ds41_remote_tcp: engine disconnected after %lld requests\n", (long long) served);
         }
-        sock_close(c);
-        std::fprintf(stderr, "ds41_remote_tcp: engine disconnected after %lld requests\n", (long long) served);
+        // the helper is gone: let go of its segments and wait for the next one
     }
-    (void) last;
 }
 
 // ---- engine side -----------------------------------------------------------------------------------------------
@@ -473,7 +535,7 @@ int engine_side(const Args& a) {
     sock_t c = open_link(a);
     if (c == SOCK_BAD) return 1;
     Hello hl;
-    if (!recv_all(c, &hl, sizeof(hl)) || hl.magic != 0x44533454 || hl.version != 2) {
+    if (!recv_all(c, &hl, sizeof(hl)) || hl.magic != 0x44533454 || (hl.version != 2 && hl.version != 3)) {
         std::fprintf(stderr, "ds41_remote_tcp: bad hello from the helper side\n");
         return 1;
     }
@@ -637,6 +699,211 @@ int engine_side(const Args& a) {
     }
 }
 
+// ---- engine side, persistent (--persist): the bridge of a shadow engine (STRATA_DS41_REMOTE_SHADOW) -----------------
+// The segments exist from the start and outlive any PC: ready = 1 only while a helper side is connected and answering.
+// A link that goes (peer closed, a send / recv timed out, no pong in --dead-ms) closes out what was in flight
+// (done = req, status kDs41RemoteAbandoned: the engine keeps its own rows), sets ready = 0, and the bridge listens
+// again.  beat_ms = the last sign of life of the PC (any reply, a pong every --ping-ms when idle); the engine treats a
+// stale one as no PC.  Each new connection bumps conn_gen after its holds[] are in place.  Both directions carry f16
+// rows; both kinds of request carry the top-k weights and come back as one weighted sum per token.
+static uint64_t random_instance() {
+    const uint64_t t = (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count();
+    uint64_t x = t ^ ((uint64_t) (uintptr_t) &t << 17) ^ 0x9E3779B97F4A7C15ull;
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33;
+    return x ? x : 1;
+}
+
+int engine_side_persist(const Args& a) {
+    std::string err;
+#ifndef _WIN32
+    shm_unlink(("/" + a.name).c_str());              // a fresh segment (an old one may still be mapped by an engine)
+    shm_unlink(("/" + a.name + "_chunk").c_str());
+#endif
+    Ds41RemoteMap map;
+    if (!map.open(a.name, true, err, sizeof(Ds41RemoteShm))) { std::fprintf(stderr, "ds41_remote_tcp: %s\n", err.c_str()); return 1; }
+    Ds41RemoteShm& S = *map.shm();
+    std::memset((void*) &S, 0, sizeof(Ds41RemoteShm));
+    S.instance = random_instance();
+    S.magic = Ds41RemoteShm::kMagic;
+    S.version = Ds41RemoteShm::kVersion;   // n_layers / n_experts / n_embd: from the first hello (the engine checks them)
+    std::fprintf(stderr, "ds41_remote_tcp: persistent segment %s (instance %llx): waiting for a PC\n", a.name.c_str(),
+                 (unsigned long long) S.instance);
+    Ds41RemoteMap cmap;
+    Ds41RemoteChunk* C = nullptr;
+    int64_t H = 0, NP = 0, served = 0;
+    std::vector<uint8_t> buf;
+    std::vector<uint16_t> h16;
+    // close out what is in flight: the engine sees done == req with a status that means "compute it yourself"
+    auto abandon = [&]() {
+        if (S.req.load() != S.done.load()) { S.status.store(kDs41RemoteAbandoned); S.done.store(S.req.load(), std::memory_order_release); }
+        if (C && C->req.load() != C->done.load()) { C->status.store(kDs41RemoteAbandoned); C->done.store(C->req.load(), std::memory_order_release); }
+    };
+    for (int64_t conn = 1;; ++conn) {
+        S.ready.store(0, std::memory_order_release);
+        if (C) C->lim_tok = C->lim_ent = 0;
+        abandon();
+        sock_t c = open_link(a);
+        if (c == SOCK_BAD) return 1;
+        set_timeouts(c, 10000);   // a vanished PC (no FIN) fails a recv in 10 s; the engine stops trusting it after STALE_MS
+        Hello hl;
+        if (!recv_all(c, &hl, sizeof(hl)) || hl.magic != 0x44533454 || hl.version != 3) {
+            std::fprintf(stderr, "ds41_remote_tcp: bad hello (version %u; --persist needs a version 3 helper side)\n", hl.version);
+            sock_close(c);
+            continue;
+        }
+        if (hl.n_embd > Ds41RemoteShm::kMaxEmbd || hl.n_layers * hl.n_experts > Ds41RemoteShm::kMaxPairs ||
+            (H && (hl.n_embd != H || hl.n_layers * hl.n_experts != NP))) {
+            std::fprintf(stderr, "ds41_remote_tcp: the helper's model does not fit this segment - dropped\n");
+            sock_close(c);
+            continue;
+        }
+        std::vector<uint8_t> holds((size_t) (hl.n_layers * hl.n_experts));
+        if (!recv_all(c, holds.data(), holds.size())) { std::fprintf(stderr, "ds41_remote_tcp: hello holds[] cut short\n"); sock_close(c); continue; }
+        if (!H) {   // the first PC: the geometry, and the prompt-chunk segment (the engine maps it once, so it stays)
+            H = hl.n_embd;
+            NP = hl.n_layers * hl.n_experts;
+            S.n_layers = hl.n_layers; S.n_experts = hl.n_experts; S.n_embd = H;
+            const int64_t cap_tok = a.chunk_cap_tok, cap_ent = a.chunk_cap_tok * 8;
+            // header, entries (+ weights), x[cap_tok rows], out[cap_tok rows] (per-token sums: at most one row a token)
+            const size_t cb = Ds41RemoteChunk::kHead + (size_t) cap_ent * 12 + 4096 + (size_t) (2 * cap_tok) * (size_t) H * 4;
+            if (!a.no_chunk && cmap.open(a.name + "_chunk", true, err, cb)) {
+                C = (Ds41RemoteChunk*) cmap.data();
+                std::memset((void*) C, 0, Ds41RemoteChunk::kHead);
+                C->has_w = 1;
+                C->bytes = (int64_t) cb; C->cap_tok = cap_tok; C->cap_ent = cap_ent; C->n_embd = H; C->out_rows = cap_tok;
+                C->magic = Ds41RemoteChunk::kMagic;
+                std::fprintf(stderr, "ds41_remote_tcp: prompt-chunk segment %s_chunk: %lld rows, %lld entries, %.0f MB\n", a.name.c_str(),
+                             (long long) cap_tok, (long long) cap_ent, cb / 1e6);
+            } else if (!a.no_chunk) std::fprintf(stderr, "ds41_remote_tcp: %s - prompts run without the helper\n", err.c_str());
+        }
+        std::memcpy(S.holds, holds.data(), holds.size());
+        S.held = hl.held; S.held_bytes = hl.held_bytes;
+        if (C) { C->lim_tok = std::min<int64_t>(C->cap_tok, hl.cap_tok); C->lim_ent = std::min<int64_t>(C->cap_ent, hl.cap_ent); }
+        abandon();
+        S.beat_ms.store(ds41_mono_ms(), std::memory_order_relaxed);
+        S.conn_gen.store(conn, std::memory_order_release);
+        S.ready.store(1, std::memory_order_release);
+        std::fprintf(stderr, "ds41_remote_tcp: connection %lld: the PC holds %lld experts (%.2f GiB), prompt chunks up to %lld rows / %lld entries - ready\n",
+                     (long long) conn, (long long) hl.held, hl.held_bytes / 1073741824.0, (long long) (C ? C->lim_tok : 0), (long long) (C ? C->lim_ent : 0));
+        int64_t last = S.req.load(), clast = C ? C->req.load() : 0, n_dec = 0, n_chk = 0, n_late = 0;
+        double ev = now_ms(), last_io = now_ms(), rtt = 0, rtt_max = 0;
+        bool up = true;
+        while (up) {
+            // the next request, or a ping when the link has been quiet for ping_ms
+            bool chunk = false, dec = false;
+            for (;;) {
+                if (C && C->req.load(std::memory_order_acquire) != clast) { chunk = true; break; }
+                if (S.req.load(std::memory_order_acquire) != last) { dec = true; break; }
+                if (now_ms() - last_io > a.ping_ms) break;
+                if (now_ms() - ev > kSpinMs) std::this_thread::sleep_for(std::chrono::microseconds(200));
+                else ds41_remote_pause();
+            }
+            if (!chunk && !dec) {   // ---- ping ----
+                Req rq{3, -1, 0, 0, 0, 0};
+                Rep rp{};
+                const double tp = now_ms();
+                if (!send_all(c, &rq, sizeof(rq)) || !recv_all(c, &rp, sizeof(rp)) || now_ms() - tp > a.dead_ms) {
+                    std::fprintf(stderr, "ds41_remote_tcp: no answer to a ping - the PC is gone\n"); up = false; break;
+                }
+                if (rp.status != 0) { std::fprintf(stderr, "ds41_remote_tcp: the PC's helper is not serving - link closed\n"); up = false; break; }
+                last_io = now_ms();
+                S.beat_ms.store(ds41_mono_ms(), std::memory_order_relaxed);
+                continue;
+            }
+            ev = now_ms();
+            if (chunk) {   // ---- a prompt chunk: header + entries + weights + f16 rows out; per-token f16 sums back ----
+                const int64_t cr = C->req.load(std::memory_order_acquire);
+                const int n = (int) C->n, ne = C->n_ent, layer = C->layer;
+                int status = 1, nrow = 0;
+                const double ta = now_ms();
+                if (n > 0 && n <= C->lim_tok && ne > 0 && ne <= C->lim_ent && layer >= 0 && layer < hl.n_layers) {
+                    const size_t eb = (size_t) ne * 12, xb = (size_t) n * (size_t) H * 2;
+                    buf.resize(sizeof(Req) + eb + xb);
+                    Req rq{2, layer, n, ne, 1, 1};
+                    std::memcpy(buf.data(), &rq, sizeof(rq));
+                    std::memcpy(buf.data() + sizeof(Req), C->ent_expert(), (size_t) ne * 4);
+                    std::memcpy(buf.data() + sizeof(Req) + (size_t) ne * 4, C->ent_tok(), (size_t) ne * 4);
+                    std::memcpy(buf.data() + sizeof(Req) + (size_t) ne * 8, C->ent_w(), (size_t) ne * 4);
+                    to_f16(C->x(), (uint16_t*) (buf.data() + sizeof(Req) + eb), (size_t) n * (size_t) H);
+                    Rep rp{};
+                    if (!send_all(c, buf.data(), buf.size()) || !recv_all(c, &rp, sizeof(rp))) { up = false; std::fprintf(stderr, "ds41_remote_tcp: connection lost (chunk)\n"); }
+                    else {
+                        status = rp.status;
+                        if (status == 0) {
+                            nrow = rp.n_ent;
+                            if (rp.pad != 1 || nrow < 0 || nrow > n || nrow > C->out_rows) { std::fprintf(stderr, "ds41_remote_tcp: bad chunk reply (%d rows, kind %d)\n", nrow, rp.pad); up = false; status = 1; }
+                            else {
+                                const size_t no = (size_t) nrow * (size_t) H;
+                                if (h16.size() < no) h16.resize(no);
+                                if (!recv_all(c, h16.data(), no * 2)) { up = false; status = kDs41RemoteAbandoned; std::fprintf(stderr, "ds41_remote_tcp: connection lost (chunk rows)\n"); }
+                                else to_f32(h16.data(), C->out(), no);
+                            }
+                        }
+                    }
+                }
+                C->n_out = nrow;
+                C->status.store(up ? status : (int) kDs41RemoteAbandoned, std::memory_order_relaxed);
+                C->done.store(cr, std::memory_order_release);
+                clast = cr;
+                ++n_chk;
+                if (n >= 1024) std::fprintf(stderr, "ds41_remote_tcp: chunk layer %d: %d rows, %d entries, status %d: %.0f ms round trip\n", layer, n, ne, status, now_ms() - ta);
+            } else {   // ---- a layer call (decode / verify) ----
+                const int64_t r = S.req.load(std::memory_order_acquire);
+                const int nt = S.nt, ne = S.n_ent, layer = S.layer;
+                const bool sums = S.has_w != 0;
+                int status = 1, nrow = 0;
+                const double ta = now_ms();
+                if (nt > 0 && nt <= Ds41RemoteShm::kMaxTok && ne > 0 && ne <= Ds41RemoteShm::kMaxEnt && layer >= 0 && layer < hl.n_layers) {
+                    const size_t eb = (size_t) ne * (sums ? 12 : 8), xb = (size_t) nt * (size_t) H * 2;
+                    buf.resize(sizeof(Req) + eb + xb);
+                    Req rq{1, layer, nt, ne, 1, sums ? 1 : 0};
+                    std::memcpy(buf.data(), &rq, sizeof(rq));
+                    std::memcpy(buf.data() + sizeof(Req), S.ent_expert, (size_t) ne * 4);
+                    std::memcpy(buf.data() + sizeof(Req) + (size_t) ne * 4, S.ent_tok, (size_t) ne * 4);
+                    if (sums) std::memcpy(buf.data() + sizeof(Req) + (size_t) ne * 8, S.ent_w, (size_t) ne * 4);
+                    cvt_to_f16(S.x, (uint16_t*) (buf.data() + sizeof(Req) + eb), 0, (size_t) nt * (size_t) H);
+                    Rep rp{};
+                    if (!send_all(c, buf.data(), buf.size()) || !recv_all(c, &rp, sizeof(rp))) { up = false; std::fprintf(stderr, "ds41_remote_tcp: connection lost\n"); }
+                    else {
+                        status = rp.status;
+                        if (status == 0) {
+                            nrow = rp.n_ent;
+                            const int cap = sums ? nt : ne;
+                            if ((rp.pad == 1) != sums || nrow < 0 || nrow > cap) { std::fprintf(stderr, "ds41_remote_tcp: bad reply (%d rows)\n", nrow); up = false; status = 1; }
+                            else {
+                                const size_t no = (size_t) nrow * (size_t) H;
+                                if (h16.size() < no) h16.resize(no);
+                                if (!recv_all(c, h16.data(), no * 2)) { up = false; std::fprintf(stderr, "ds41_remote_tcp: connection lost (rows)\n"); }
+                                else cvt_to_f32(h16.data(), S.out, 0, no);
+                            }
+                        }
+                    }
+                }
+                S.n_out = nrow;
+                S.status.store(up ? status : (int) kDs41RemoteAbandoned, std::memory_order_relaxed);
+                S.done.store(r, std::memory_order_release);
+                last = r;
+                ++n_dec;
+                const double d = now_ms() - ta;
+                rtt += d;
+                rtt_max = std::max(rtt_max, d);
+                if (d > 5.0) ++n_late;
+                if (++served % 2000 == 0) {
+                    std::fprintf(stderr, "ds41_remote_tcp: %lld layer calls: round trip %.0f us avg, %.0f us max, %lld over 5 ms\n", (long long) served,
+                                 1000.0 * rtt / 2000.0, 1000.0 * rtt_max, (long long) n_late);
+                    rtt = rtt_max = 0;
+                    n_late = 0;
+                }
+            }
+            last_io = now_ms();
+            if (up) S.beat_ms.store(ds41_mono_ms(), std::memory_order_relaxed);
+        }
+        sock_close(c);
+        std::fprintf(stderr, "ds41_remote_tcp: connection %lld closed after %lld layer calls and %lld prompt chunks - computing alone, listening again\n",
+                     (long long) conn, (long long) n_dec, (long long) n_chk);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -654,5 +921,5 @@ int main(int argc, char** argv) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
     if (const char* sp = std::getenv("DS41_TCP_SPIN_MS")) kSpinMs = std::atof(sp);
-    return a.helper_side ? helper_side(a) : engine_side(a);
+    return a.helper_side ? helper_side(a) : a.persist ? engine_side_persist(a) : engine_side(a);
 }
