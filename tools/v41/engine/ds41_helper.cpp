@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace strata::v41;
@@ -55,6 +56,7 @@ struct Args {
     int vram_cache_min_age = 8;  // --vram-cache-min-age N: a slot is a victim only if unused for N requests
     double chunk_stage_gib = 3.0;   // --chunk-stage-gib G: VRAM for the RAM tier's blobs during a prompt chunk (staged in waves)
     int ram_pin = 1;        // --ram-pin 0: plain (pageable) host memory for it
+    std::string park_file;  // --park-file F: while F exists the helper gives its VRAM back (keeps the pinned RAM tier), see "park"
 };
 
 bool parse(int argc, char** argv, Args& a) {
@@ -76,6 +78,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--vram-cache") a.vram_cache = std::atoi(next().c_str());
         else if (k == "--vram-cache-min-age") a.vram_cache_min_age = std::atoi(next().c_str());
         else if (k == "--chunk-stage-gib") a.chunk_stage_gib = std::atof(next().c_str());
+        else if (k == "--park-file") a.park_file = next();
         else { std::fprintf(stderr, "ds41_helper: unknown argument %s\n", k.c_str()); return false; }
     }
     return !a.model.empty() && !a.rank.empty();
@@ -814,11 +817,109 @@ int main(int argc, char** argv) {
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
+    // ---- park (--park-file): give the card back without letting go of the RAM tier.  While the file exists: ready = 0
+    // (the bridge closes the link, the engine computes alone), the slab, the staging areas and the prompt-chunk buffers
+    // are freed (the CUDA context, the small request buffers and the pinned RAM tier stay).  When it is gone: the same
+    // buffers again, the card's set uploaded from the RAM tier into its home slots (the LRU starts over), ready = 1 (the
+    // bridge reconnects within its 2 s poll).  Only with the card's set in the RAM tier (--vram-cache 1 with a RAM tier).
+    bool parked = false;
+    double next_park_check = 0;
+    struct Dev { void** p; size_t bytes; bool zero; };
+    std::vector<Dev> devs;
+    devs.push_back({(void**) &slab, slab_bytes, true});
+    if (d_stage) devs.push_back({(void**) &d_stage, (size_t) kStage * max_blob, false});
+#if defined(DS41_HELPER_MMQ)
+    if (d_cstage) devs.push_back({(void**) &d_cstage, (size_t) cst_slots * cst_stride + ((size_t) 1 << 20), true});
+    if (m_gu) devs.push_back({&m_gu, (size_t) kMr * (size_t) (2 * FF) * 4, false});
+    if (m_h) devs.push_back({&m_h, (size_t) kMr * (size_t) FF * 4, false});
+    if (m_xg) devs.push_back({&m_xg, mmq::q8_bytes(kMr, H), false});
+    if (m_xu) devs.push_back({&m_xu, mmq::q8_bytes(kMr, H), false});
+    if (m_xd) devs.push_back({&m_xd, mmq::q8_bytes(kMr, FF), false});
+    if (m_tc) devs.push_back({&m_tc, (size_t) kTc * tc_slot, false});
+#endif
+    if (d_cx) devs.push_back({(void**) &d_cx, (size_t) a.chunk_tok * H * 4, false});
+    if (d_cxq) devs.push_back({&d_cxq, (size_t) a.chunk_tok * sk::native_q8_1_bytes((int) H, 1), false});
+    if (d_cscr) devs.push_back({&d_cscr, sk::native_expert_scratch_bytes(kMr, FF), false});
+    for (int b = 0; b < 2; ++b) if (d_cout[b]) devs.push_back({(void**) &d_cout[b], (size_t) kMr * H * 4, false});
+    const bool can_park = !a.park_file.empty() && lru;
+    if (!a.park_file.empty() && !can_park)
+        std::fprintf(stderr, "ds41_helper: --park-file needs the card's set in the RAM tier (--vram-cache 1 and --ram-gib) - ignored\n");
+    auto park = [&]() {
+        const double t = now_ms();
+        S.ready.store(0, std::memory_order_release);
+        cudaStreamSynchronize(st);
+        if (wst) cudaStreamSynchronize(wst);
+        for (int b = 0; b < 2; ++b) if (cs[b]) cudaStreamSynchronize(cs[b]);
+        size_t freed = 0;
+        for (Dev& d : devs) { cudaFree(*d.p); *d.p = nullptr; freed += d.bytes; }
+        std::fill(dptr.begin(), dptr.end(), 0ULL);
+        parked = true;
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        std::fprintf(stderr, "ds41_helper: parked: %.2f GiB of VRAM given back in %.0f ms (card: %.2f GiB free of %.2f); the RAM tier stays\n",
+                     freed / 1073741824.0, now_ms() - t, fr / 1073741824.0, tot / 1073741824.0);
+    };
+    auto unpark = [&]() -> bool {
+        const double t = now_ms();
+        for (Dev& d : devs) {
+            if (cudaMalloc(d.p, d.bytes) != cudaSuccess) {
+                cudaGetLastError();
+                for (Dev& e : devs) { if (*e.p) cudaFree(*e.p); *e.p = nullptr; }
+                return false;   // the card is still in use: stay parked, try again later
+            }
+            if (d.zero) cudaMemsetAsync(*d.p, 0, d.bytes, st);
+        }
+        // the card's set back in its home slots, from the RAM tier (which holds it under --vram-cache)
+        std::fill(dptr.begin(), dptr.end(), 0ULL);
+        std::fill(vslot_of.begin(), vslot_of.end(), -1);
+        for (auto& v : vslots) v.clear();
+        for (const Grp& g : grps)
+            for (size_t q = 0; q < g.es.size(); ++q) {
+                const size_t at = (size_t) (g.layer * G.n_experts + g.es[q]);
+                uint8_t* d = slab + g.off + q * (size_t) cstride[(size_t) g.c];
+                cudaMemcpyAsync(d, hptr[at], src.expert_bytes(g.layer, g.es[q]), cudaMemcpyHostToDevice, st);
+                dptr[at] = (unsigned long long) d;
+            }
+        for (const auto& le : set) {
+            const int c = G.cls(le.first, le.second);
+            const int32_t at = (int32_t) (le.first * G.n_experts + le.second);
+            vslot_of[(size_t) at] = (int32_t) vslots[(size_t) c].size();
+            vslots[(size_t) c].push_back({dptr[(size_t) at], at, served});
+        }
+        if (d_wmeta) {
+            const unsigned long long p = dptr[(size_t) (set.front().first * G.n_experts + set.front().second)];
+            cudaMemcpyAsync(d_wmeta, &p, 8, cudaMemcpyHostToDevice, st);
+        }
+        if (!ck(cudaStreamSynchronize(st), "unpark")) { for (Dev& e : devs) { if (*e.p) cudaFree(*e.p); *e.p = nullptr; } return false; }
+        parked = false;
+        S.beat_ms.store(ds41_mono_ms(), std::memory_order_relaxed);
+        S.ready.store(1, std::memory_order_release);
+        std::fprintf(stderr, "ds41_helper: back: %zu experts (%.2f GiB) uploaded from the RAM tier in %.0f ms - serving\n", set.size(),
+                     held_b / 1073741824.0, now_ms() - t);
+        return true;
+    };
     bool warm_on = true;
     for (;;) {
         int64_t r;
         while ((r = S.req.load(std::memory_order_acquire)) == last) {
             if (S.stop.load(std::memory_order_relaxed)) goto out;
+            if (can_park && now_ms() >= next_park_check) {
+                next_park_check = now_ms() + 250.0;
+                FILE* pf = std::fopen(a.park_file.c_str(), "rb");
+                const bool want = pf != nullptr;
+                if (pf) std::fclose(pf);
+                if (want && !parked) park();
+                else if (!want && parked && !unpark()) next_park_check = now_ms() + 2000.0;
+            }
+            if (parked) {   // nothing on the card: refuse whatever still comes (a transient status: the engine computes it)
+                if (C) {
+                    const int64_t cr = C->req.load(std::memory_order_acquire);
+                    if (cr != clast) { C->status.store(8, std::memory_order_relaxed); C->done.store(cr, std::memory_order_release); clast = cr; }
+                }
+                if (now_ms() - last_beat >= 50.0) { last_beat = now_ms(); S.beat_ms.store(ds41_mono_ms(), std::memory_order_relaxed); }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
             if (C) {
                 const int64_t cr = C->req.load(std::memory_order_acquire);
                 if (cr != clast) {
@@ -856,6 +957,12 @@ int main(int argc, char** argv) {
                 last_busy = now_ms();
             }
             ds41_remote_pause();
+        }
+        if (parked) {   // a request that came as the card was given back
+            S.status.store(8, std::memory_order_relaxed);
+            S.done.store(r, std::memory_order_release);
+            last = r;
+            continue;
         }
         const double tq = now_ms();
         ts = tq;
