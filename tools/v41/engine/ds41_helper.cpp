@@ -18,6 +18,10 @@
 #endif
 
 #include <cuda_runtime.h>
+#ifdef _WIN32   // (windows.h comes with ds41_remote.hpp)
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")
+#endif
 
 #include <algorithm>
 #include <future>
@@ -57,6 +61,8 @@ struct Args {
     double chunk_stage_gib = 3.0;   // --chunk-stage-gib G: VRAM for the RAM tier's blobs during a prompt chunk (staged in waves)
     int ram_pin = 1;        // --ram-pin 0: plain (pageable) host memory for it
     std::string park_file;  // --park-file F: while F exists the helper gives its VRAM back (keeps the pinned RAM tier), see "park"
+    double idle_nap_ms = 0;  // --idle-nap-ms T (0 = off): after T ms without a request the serving thread naps 1 ms per check
+                             // instead of spinning (a generation's requests come < 100 ms apart, so it only naps between turns)
 };
 
 bool parse(int argc, char** argv, Args& a) {
@@ -79,6 +85,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--vram-cache-min-age") a.vram_cache_min_age = std::atoi(next().c_str());
         else if (k == "--chunk-stage-gib") a.chunk_stage_gib = std::atof(next().c_str());
         else if (k == "--park-file") a.park_file = next();
+        else if (k == "--idle-nap-ms") a.idle_nap_ms = std::atof(next().c_str());
         else { std::fprintf(stderr, "ds41_helper: unknown argument %s\n", k.c_str()); return false; }
     }
     return !a.model.empty() && !a.rank.empty();
@@ -340,6 +347,16 @@ int main(int argc, char** argv) {
     ok = ok && ck(cudaHostRegister(&S, sizeof(Ds41RemoteShm), cudaHostRegisterDefault), "register the segment");
     cudaStream_t st = nullptr;
     ok = ok && ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
+    // DS41_HELPER_OVERLAP=1 (12/01, opt-in): a decode request's RAM-tier blobs go up on a second stream while the experts
+    // already on the card are computed; the moved / staged ones are computed after their copy (same rows, same kernels)
+    static const bool overlap = std::getenv("DS41_HELPER_OVERLAP") && std::atoi(std::getenv("DS41_HELPER_OVERLAP")) != 0;
+    cudaStream_t st2 = nullptr;
+    cudaEvent_t ev_up = nullptr;
+    if (overlap)
+        ok = ok && ck(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking), "copy stream") &&
+             ck(cudaEventCreateWithFlags(&ev_up, cudaEventDisableTiming), "copy event");
+    struct Pend { void* d; const void* s; size_t n; int32_t e; };
+    std::vector<Pend> pend;
     if (!ok) return fail("buffers");
 
     // ---- prompt chunks: the `<name>_chunk` segment and its buffers.  The chunk's rows go up once (fp32, as the
@@ -816,6 +833,7 @@ int main(int argc, char** argv) {
     // the serving thread spins between requests; keep the scheduler from parking it behind the pool's workers
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    if (a.idle_nap_ms > 0) timeBeginPeriod(1);   // a 1 ms nap, not a 15.6 ms scheduler tick
 #endif
     // ---- park (--park-file): give the card back without letting go of the RAM tier.  While the file exists: ready = 0
     // (the bridge closes the link, the engine computes alone), the slab, the staging areas and the prompt-chunk buffers
@@ -956,7 +974,8 @@ int main(int argc, char** argv) {
                                               (const int32_t*) (d_wmeta + 32), 1, 1, d_wxq, d_wscratch, d_wout, wst, 1);
                 last_busy = now_ms();
             }
-            ds41_remote_pause();
+            if (a.idle_nap_ms > 0 && now_ms() - last_req > a.idle_nap_ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            else ds41_remote_pause();
         }
         if (parked) {   // a request that came as the card was given back
             S.status.store(8, std::memory_order_relaxed);
@@ -973,6 +992,7 @@ int main(int argc, char** argv) {
         // staging slot first (H2D on the request stream, so the kernels below see them)
         stg_e.clear();
         stg_p.clear();
+        pend.clear();
         ram_e.clear();
         cpu_rows.clear();
         bool cpu_ent[Ds41RemoteShm::kMaxEnt] = {};
@@ -1035,7 +1055,8 @@ int main(int argc, char** argv) {
                 if (best >= 0) {
                     VSlot& v = vs[(size_t) best];
                     if (v.at >= 0) { dptr[(size_t) v.at] = 0; vslot_of[(size_t) v.at] = -1; }   // the victim is served from RAM from now on
-                    ck(cudaMemcpyAsync((void*) v.d, hptr[at], src.expert_bytes(layer, e), cudaMemcpyHostToDevice, st), "cache h2d");
+                    if (overlap) pend.push_back({(void*) v.d, hptr[at], src.expert_bytes(layer, e), e});
+                    else ck(cudaMemcpyAsync((void*) v.d, hptr[at], src.expert_bytes(layer, e), cudaMemcpyHostToDevice, st), "cache h2d");
                     v.at = (int32_t) at;
                     v.used = served;
                     dptr[at] = v.d;
@@ -1054,9 +1075,11 @@ int main(int argc, char** argv) {
         if (ncj > 0 && status == 0) cpu_done = std::async(std::launch::async, [&]() { cpool->run_split_multi_native(*cjobs[0].fmt, cjobs.data(), ncj); });
         for (size_t q = 0; q < stg_e.size() && status == 0; ++q) {
             uint8_t* d = d_stage + q * max_blob;
-            ck(cudaMemcpyAsync(d, hptr[(size_t) (layer * G.n_experts + stg_e[q])], src.expert_bytes(layer, stg_e[q]), cudaMemcpyHostToDevice, st), "stage h2d");
+            if (overlap) pend.push_back({d, hptr[(size_t) (layer * G.n_experts + stg_e[q])], src.expert_bytes(layer, stg_e[q]), stg_e[q]});
+            else ck(cudaMemcpyAsync(d, hptr[(size_t) (layer * G.n_experts + stg_e[q])], src.expert_bytes(layer, stg_e[q]), cudaMemcpyHostToDevice, st), "stage h2d");
             stg_p[q] = (unsigned long long) d;
         }
+        auto is_pend = [&](int32_t e) { for (const Pend& p : pend) if (p.e == e) return true; return false; };
         auto blob_of = [&](int32_t e) -> unsigned long long {
             const unsigned long long d = dptr[(size_t) (layer * G.n_experts + e)];
             if (d) return d;
@@ -1082,12 +1105,16 @@ int main(int argc, char** argv) {
             bool taken[Ds41RemoteShm::kMaxEnt] = {};
             for (int i = 0; i < ne; ++i) taken[i] = cpu_ent[i];
             size_t meta_at = 0;
+            size_t n_ready = 0;   // overlap: launches [0, n_ready) use only blobs already on the card
+            for (int pass = 0; pass < (pend.empty() ? 1 : 2); ++pass) {
+            if (pass == 1) n_ready = launches.size();
             for (int i0 = 0; i0 < ne && status == 0; ++i0) {
-                if (taken[i0]) continue;
+                if (taken[i0] || (!pend.empty() && is_pend(S.ent_expert[i0]) != (pass == 1))) continue;
                 const int c = G.cls(layer, S.ent_expert[i0]);
                 ptr.clear(); start.clear(); dst.clear(); tok.clear();
                 for (int i = i0; i < ne; ++i) {   // i: the first entry of a not yet grouped expert of class c
                     if (taken[i] || G.cls(layer, S.ent_expert[i]) != c) continue;
+                    if (!pend.empty() && is_pend(S.ent_expert[i]) != (pass == 1)) continue;
                     const int32_t e = S.ent_expert[i];
                     ptr.push_back(blob_of(e));
                     start.push_back((int32_t) dst.size());
@@ -1113,15 +1140,28 @@ int main(int argc, char** argv) {
                 std::memcpy(h_meta + L.o_tok, tok.data(), 4 * L.ne);
                 launches.push_back(L);
             }
+            }
+            if (pend.empty()) n_ready = launches.size();
             stage(1);   // the groups on the host
             if (status == 0) ck(cudaMemcpyAsync(d_meta, h_meta, meta_at, cudaMemcpyHostToDevice, st), "meta");
             stage(2);   // metadata up
-            for (const Launch& L : launches) {
+            for (size_t li = 0; li < launches.size(); ++li) {
                 if (status != 0) break;
+                if (li == n_ready && !pend.empty()) {   // the card's own experts are queued: now the RAM-tier blobs, on st2
+                    for (const Pend& p : pend) ck(cudaMemcpyAsync(p.d, p.s, p.n, cudaMemcpyHostToDevice, st2), "overlap h2d");
+                    ck(cudaEventRecord(ev_up, st2), "overlap event");
+                    ck(cudaStreamWaitEvent(st, ev_up, 0), "overlap wait");
+                }
+                const Launch& L = launches[li];
                 sk::native_expert_grouped(gll[(size_t) L.c], (const unsigned long long*) (d_meta + L.o_ptr),
                                           (const int32_t*) (d_meta + L.o_st), (const int32_t*) (d_meta + L.o_ng),
                                           (const int32_t*) (d_meta + L.o_dst), (const int32_t*) (d_meta + L.o_tok), L.ng,
                                           (int64_t) L.ne, d_xq, d_scratch, d_out, st, L.ng);
+            }
+            if (status == 0 && !pend.empty() && n_ready == launches.size()) {   // (no launch needed them: still wait for the copies)
+                for (const Pend& p : pend) ck(cudaMemcpyAsync(p.d, p.s, p.n, cudaMemcpyHostToDevice, st2), "overlap h2d");
+                ck(cudaEventRecord(ev_up, st2), "overlap event");
+                ck(cudaStreamWaitEvent(st, ev_up, 0), "overlap wait");
             }
             stage(3);   // the grouped launches
             if (status == 0) ck(cudaMemcpyAsync(S.out, d_out, (size_t) ne * H * 4, cudaMemcpyDeviceToHost, st), "out d2h");
