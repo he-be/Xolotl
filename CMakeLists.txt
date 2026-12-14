@@ -667,6 +667,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       target_compile_options(strata_exl3_coop PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>")
     endif()
     set_target_properties(strata_exl3_coop PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # llm-server fork: the exllamav3 coop kernels use mma m16n8k8/k16 (sm_75+/sm_80+); drop older targets (a V100 in an
+    # "86;70" build never runs EXL3 experts) instead of failing in ptxas
+    set(_exl3_coop_archs ${CMAKE_CUDA_ARCHITECTURES})
+    list(FILTER _exl3_coop_archs EXCLUDE REGEX "^(5|6|70|72)")
+    if(_exl3_coop_archs)
+      set_target_properties(strata_exl3_coop PROPERTIES CUDA_ARCHITECTURES "${_exl3_coop_archs}")
+    endif()
     target_link_libraries(strata_kernels PUBLIC strata_exl3_coop)
     target_compile_definitions(strata_kernels PUBLIC STRATA_EXL3_COOP=1)
     # exl3::expert_coop vs exl3::expert_grouped on real XQ-EXL3 expert blobs: test_ds41_exl3_coop --cache <xql3 cache dir>
