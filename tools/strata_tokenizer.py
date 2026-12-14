@@ -131,13 +131,14 @@ ERNIE5_PATTERNS = (
 )
 PRE_PATTERNS = {
     "qwen35": [QWEN35_PATTERN],
+    "qwen4": [QWEN35_PATTERN],   # Qwen4-35B-A3B (llama.cpp #33626): the qwen35 split, tiktoken-encoded -> ignore_merges
     "ernie5": ERNIE5_PATTERNS,
     "joyai-llm": JOYAI_LLM_PATTERNS,
     "lfm2": [LLAMA3_PATTERN],
     "llama4": [GPT4O_PATTERN],
     "inkling2": [GPT4O_PATTERN],
 }
-IGNORE_MERGES = {"lfm2"}   # llama.cpp's ignore_merges: a whole piece found in the vocabulary is taken as it is
+IGNORE_MERGES = {"lfm2", "qwen4"}   # llama.cpp's ignore_merges: a whole piece found in the vocabulary is taken as it is
 
 
 # The `deepseek-v3` pre-tokenizer (DeepSeek-V3 / V4.1; llama.cpp LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM, the same regex list as
@@ -715,7 +716,7 @@ class PromptEncoder:
 
     def __init__(self, tok, keep: int = 4):
         self.tok, self.keep = tok, keep
-        # (text, plain spans, ids, mark ends, mark counts)
+        # (text, plain spans, ids, mark ends, mark counts, index of the first mark extend() added or None)
         self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
         self.lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
@@ -729,6 +730,12 @@ class PromptEncoder:
         for e in entries:
             same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
             k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
+            if len(e) > 5 and e[5] is not None:
+                # a reply's own boundaries (extend): each ends a special token the model sampled, so no literal of the new
+                # text can straddle it - the margin's case - and the end of the reply (its last special) is usable
+                kg = bisect.bisect_right(e[3], same) - 1
+                if kg >= e[5]:
+                    k = kg
             if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
                 src, cut_k = e, k
         if src is None:
@@ -749,8 +756,51 @@ class PromptEncoder:
         # prompts one conversation: only the entry whose text is mostly reused is replaced
         old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
         with self.lock:
-            self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
+            self.entries = [(text, plain, ids, ends, counts, None)] + [e for e in self.entries if e is not old][:self.keep - 1]
         return list(ids)
+
+    def extend(self, prompt_ids: list[int], generated: list[int]) -> bool:
+        """A reply to the kept prompt `prompt_ids` (or one that starts with it) was generated: its entry is continued
+        with the ids the model SAMPLED, and a resume point after each special token in them.
+
+        A model does not always sample the canonical split of its own text (Hy4-flash writes '.' then '\\n\\n' where
+        BPE gives '.\\n\\n', 2026-12-03: 3 of 3 replies differ from their re-encoding within 62-130 tokens).  The client
+        sends the reply back as text and the next prompt re-encoded it canonically: its ids left the engine's cache
+        inside the reply, and an engine that cannot rewind that far (Hy4's compressed KV without a checkpoint there)
+        read the whole prompt again ("0 reused", 10-15K tokens a turn).  With the sampled ids kept, a prompt whose text
+        repeats the reply takes them up to the last special token both share - the ids the engine has cached.  The
+        engine still compares ids itself, so a reply that is not repeated as it was written costs reuse, never output.
+        Returns whether an entry was continued."""
+        if not generated:
+            return False
+        with self.lock:
+            entries = self.entries
+        src = None
+        for e in entries:
+            n = len(e[2])
+            if n <= len(prompt_ids) and (src is None or n > len(src[2])) and prompt_ids[:n] == e[2]:
+                src = e
+        if src is None:
+            return False
+        gen = list(prompt_ids[len(src[2]):]) + list(generated)
+        special = getattr(self, "_special", None)
+        if special is None:                             # the ids encode(parse_special=True) matches as special tokens
+            special = self._special = set((getattr(self.tok, "special_tokens", None) or {}).values())
+        text, ends, counts, last = src[0], list(src[3]), list(src[4]), 0
+        first = len(ends) if len(src) <= 5 or src[5] is None else src[5]   # the index of the first reply boundary
+        for j, t in enumerate(gen):
+            if t in special:
+                text += self.tok.decode(gen[last:j + 1])
+                last = j + 1
+                ends.append(len(text))
+                counts.append(len(src[2]) + j + 1)
+        text += self.tok.decode(gen[last:]) if last < len(gen) else ""
+        if text != src[0] + self.tok.decode(gen):     # (a multi-byte character cut by a special token: not kept)
+            return False
+        entry = (text, src[1], src[2] + gen, ends, counts, first)
+        with self.lock:
+            self.entries = [entry] + [e for e in self.entries if e is not src][:self.keep - 1]
+        return True
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""
@@ -800,6 +850,8 @@ def main() -> int:
     ap.add_argument("--encode", metavar="TEXT", help="print the token ids of TEXT (comma separated)")
     ap.add_argument("--encode-file", metavar="F", help="the same, for a file's whole contents")
     ap.add_argument("--bos", action="store_true", help="with --encode*: prepend the BOS id")
+    ap.add_argument("--special", action="store_true",
+                    help="with --encode*: match control literals such as <|im_start|> as their special ids")
     args = ap.parse_args()
     if args.encode is not None or args.encode_file is not None:
         tk = Tokenizer.from_gguf(args.gguf)
@@ -807,7 +859,7 @@ def main() -> int:
             text = pathlib.Path(args.encode_file).read_text(encoding="utf-8")
         else:
             text = args.encode
-        ids = tk.encode(text)
+        ids = tk.encode(text, parse_special=args.special)
         if args.bos:
             ids = [int(tk.special_ids.get("tokenizer.ggml.bos_token_id", 2))] + ids
         print(",".join(str(i) for i in ids))

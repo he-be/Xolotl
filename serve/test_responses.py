@@ -15,8 +15,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import responses  # noqa: E402
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.responses import (ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
+from serve.frontend import ChatTemplate, Event, ToolCall  # noqa: E402
+from serve.responses import (Assembler, ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
                              prompt_tools, request_tools, template_kwargs, text_format, thread_title_events)
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
@@ -115,6 +115,60 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names["apply_patch"], (None, "apply_patch", "custom"))
         self.assertEqual(skipped, ["web_search"])
         self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": "none"})[0])
+        self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": {"type": "none"}})[0])
+
+    def test_request_tools_validates_parameters_namespace_and_stabilizes_order(self):
+        for bad, param in (
+            ([{"type": "function", "name": "f", "parameters": "not-a-dict"}], "tools[0].parameters"),
+            ([{"type": "function", "name": "f", "parameters": []}], "tools[0].parameters"),
+            ([{"type": "namespace", "tools": [{"type": "function", "name": "f"}]}], "tools[0].name"),
+            ([{"type": "namespace", "name": 123, "tools": []}], "tools[0].name"),
+            ([{"type": "namespace", "name": "ns", "tools": "bad"}], "tools[0].tools"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ResponsesError) as e:
+                    request_tools({"tools": bad})
+                self.assertEqual(e.exception.param, param)
+        # Same tool set re-sent in another registration order keeps first-seen order for KV prefix reuse.
+        t_a = {"type": "function", "name": "stable_alpha", "parameters": {"type": "object"}}
+        t_b = {"type": "function", "name": "stable_beta", "parameters": {"type": "object"}}
+        first, _, _ = request_tools({"tools": [t_a, t_b]})
+        second, _, _ = request_tools({"tools": [t_b, t_a]})
+        self.assertEqual([t["name"] for t in first], ["stable_alpha", "stable_beta"])
+        self.assertEqual([t["name"] for t in second], ["stable_alpha", "stable_beta"])
+
+    def test_unhashable_or_duplicate_call_ids_and_empty_image_url_dict(self):
+        # Unhashable call_id values must not crash _order_tool_results with TypeError.
+        for bad_id in ([], {"k": "v"}):
+            with self.subTest(bad_id=bad_id):
+                msgs = input_messages({"input": [
+                    {"role": "user", "content": "q"},
+                    {"type": "function_call", "call_id": bad_id, "name": "f", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": bad_id, "output": "x"},
+                ]})
+                self.assertEqual(msgs[-1], {"role": "tool", "content": "x"})
+                self.assertNotIn("_call_id", msgs[1]["tool_calls"][0])
+        # Duplicate call_id in the assistant turn is ambiguous -> preserve received result order.
+        dup = input_messages({"input": [
+            {"role": "user", "content": "q"},
+            {"type": "function_call", "call_id": "dup", "name": "f", "arguments": "{\"i\":1}"},
+            {"type": "function_call", "call_id": "dup", "name": "f", "arguments": "{\"i\":2}"},
+            {"type": "function_call_output", "call_id": "dup", "output": "first"},
+            {"type": "function_call_output", "call_id": "dup", "output": "second"},
+        ]})
+        self.assertEqual([m["content"] for m in dup[2:]], ["first", "second"])
+        # Valid dict-form image_url still extracts its URL string cleanly.
+        ok_img = input_messages({"input": [{"role": "user", "content": [
+            {"type": "input_image", "image_url": {"url": "https://example.com/a.png"}}]}]})
+        self.assertEqual(ok_img, [{"role": "user", "content": [{"type": "image", "source": "https://example.com/a.png"}]}])
+        # Empty dict-form image_url must be rejected as unsupported_parameter rather than passing "" through.
+        for bad_img in ({}, {"url": ""}, {"url": "   "}, 123):
+            with self.subTest(bad_img=bad_img):
+                with self.assertRaises(ResponsesError) as e:
+                    input_messages({"input": [{"role": "user", "content": [
+                        {"type": "input_image", "image_url": bad_img}]}]})
+                self.assertEqual(e.exception.param, "input[0].content[0]")
+                self.assertEqual(e.exception.code, "unsupported_parameter")
 
     def test_additional_tools_input_items_are_accepted(self):
         """#782: Codex sends an `additional_tools` input item; it used to be refused with a 400."""
@@ -137,6 +191,58 @@ class Parsing(unittest.TestCase):
         self.assertEqual(text_format({"text": {"format": {"type": "json_schema", "name": "n", "schema": {}}}}),
                          {"type": "json_schema", "json_schema": {"name": "n", "schema": {}}})
         self.assertIsNone(text_format({"text": {"format": {"type": "text"}}}))
+
+    def test_reasoning_empty_content_falls_back_to_encrypted_content_and_validates_types(self):
+        enc = ENCRYPTED_PREFIX + base64.b64encode(json.dumps({"text": "saved thought"}).encode()).decode()
+        msgs = input_messages({"input": [
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": ""}], "encrypted_content": enc},
+            {"role": "assistant", "content": "done"},
+        ]})
+        self.assertEqual(msgs, [{"role": "assistant", "content": "done", "reasoning_content": "saved thought"}])
+        for bad_content in (123, "think", {"type": "reasoning_text", "text": "x"}):
+            with self.subTest(bad_content=bad_content):
+                with self.assertRaises(ResponsesError) as e:
+                    input_messages({"input": [{"type": "reasoning", "content": bad_content}]})
+                self.assertEqual(e.exception.param, "input[0].content")
+        with self.assertRaises(ResponsesError) as e:
+            input_messages({"input": [{"type": "reasoning", "content": [{"type": "reasoning_text", "text": 123}]}]})
+        self.assertEqual(e.exception.param, "input[0].content[0].text")
+        for bad_payload in ({"text": 123}, {"text": None}, ["not a dict"]):
+            bad_enc = ENCRYPTED_PREFIX + base64.b64encode(json.dumps(bad_payload).encode()).decode()
+            with self.subTest(bad_payload=bad_payload):
+                with self.assertRaises(ResponsesError) as e:
+                    input_messages({"input": [{"type": "reasoning", "encrypted_content": bad_enc}]})
+                self.assertEqual((e.exception.param, e.exception.code),
+                                 ("input[0].encrypted_content", "invalid_encrypted_content"))
+
+    def test_content_namespace_tools_and_description_reject_invalid_types(self):
+        with self.assertRaises(ResponsesError) as e:
+            input_messages({"input": [{"role": "user", "content": [{"type": "input_text", "text": 123}]}]})
+        self.assertEqual(e.exception.param, "input[0].content[0].text")
+        with self.assertRaises(ResponsesError) as e:
+            input_messages({"input": [{"role": "assistant", "content": [{"type": "refusal", "refusal": ["no"]}]}]})
+        self.assertEqual(e.exception.param, "input[0].content[0].refusal")
+        for bad_ns in (123, ["ns"]):
+            with self.subTest(bad_ns=bad_ns):
+                with self.assertRaises(ResponsesError) as e:
+                    input_messages({"input": [{"type": "function_call", "name": "f", "namespace": bad_ns}]})
+                self.assertEqual(e.exception.param, "input[0].namespace")
+        # None / empty namespace still means un-namespaced
+        self.assertEqual(
+            input_messages({"input": [{"type": "function_call", "name": "f", "namespace": None, "arguments": "{}"}]}),
+            [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "f", "arguments": {}}}]}],
+        )
+        for bad_tools in (False, 0, "", {}):
+            with self.subTest(bad_tools=bad_tools):
+                with self.assertRaises(ResponsesError) as e:
+                    request_tools({"tools": bad_tools})
+                self.assertEqual(e.exception.param, "tools")
+        with self.assertRaises(ResponsesError) as e:
+            request_tools({"tools": [{"type": "function", "name": "f", "description": 123}]})
+        self.assertEqual(e.exception.param, "tools[0].description")
+        with self.assertRaises(ResponsesError) as e:
+            request_tools({"tools": [{"type": "namespace", "name": "ns", "description": 123, "tools": []}]})
+        self.assertEqual(e.exception.param, "tools[0].description")
 
 
 # ------------------------------------------------------------------------------------------------ Codex compaction
@@ -269,6 +375,87 @@ class CodexCompaction(unittest.TestCase):
         odd = {"x-codex-turn-metadata": json.dumps({"request_kind": ["compaction"], "session_id": "019a-a",
                                                     "thread_id": "019a-a"})}
         self.assertEqual(tools_of(codex_request("compaction", meta=odd)), (None, None))   # not a compaction: as sent
+
+    def test_compaction_with_additional_tools_or_tool_choice_none_keeps_own_tools(self):
+        tools_of(codex_request("turn", tools=TOOLS))
+        extra = {"type": "additional_tools", "tools": OTHER_TOOLS}
+        req_extra = codex_request("compaction")
+        req_extra["input"] = [extra, *req_extra["input"]]
+        own, shown = tools_of(req_extra)
+        self.assertEqual([t["name"] for t in own], ["read_file"])
+        self.assertEqual(shown, own)
+        for choice in ("none", {"type": "none"}):
+            with self.subTest(choice=choice):
+                req_none = codex_request("compaction")
+                req_none["tool_choice"] = choice
+                self.assertEqual(tools_of(req_none), (None, None))
+
+
+class AssemblerBehavior(unittest.TestCase):
+    def test_json_mode_streams_and_preserves_order_after_first_tool_call(self):
+        asm = Assembler({"model": "m"}, "m", 10, {}, False, json_mode=True)
+        events = list(asm.start())
+        c1 = ToolCall(name="exec_command", arguments={"cmd": "ls"}, id="call_1")
+        c2 = ToolCall(name="exec_command", arguments={"cmd": "pwd"}, id="call_2")
+        events += asm.feed(Event("content", "First."))
+        events += asm.feed(Event("tool_start", call=c1))
+        events += asm.feed(Event("tool_args", '{"cmd":"ls"}', call=c1))
+        events += asm.feed(Event("tool_call", call=c1))
+        mid = asm.feed(Event("content", "Between."))
+        # Once a tool call happened, later text streams immediately instead of staying buffered until finish().
+        self.assertIn("response.output_text.delta", [e["type"] for e in mid])
+        events += mid
+        events += asm.feed(Event("tool_start", call=c2))
+        events += asm.feed(Event("tool_args", '{"cmd":"pwd"}', call=c2))
+        events += asm.feed(Event("tool_call", call=c2))
+        events += asm.finish({"finish": "stop", "completion_tokens": 12})
+        output = events[-1]["response"]["output"]
+        self.assertEqual([o["type"] for o in output], ["message", "function_call", "message", "function_call"])
+        self.assertEqual(output[0]["content"][0]["text"], "First.")
+        self.assertEqual(output[2]["content"][0]["text"], "Between.")
+
+        # Truncation after a tool call + trailing text marks that trailing message incomplete.
+        asm2 = Assembler({"model": "m"}, "m", 10, {}, False, json_mode=True)
+        ev2 = list(asm2.start())
+        ev2 += asm2.feed(Event("tool_start", call=c1))
+        ev2 += asm2.feed(Event("tool_args", '{"cmd":"ls"}', call=c1))
+        ev2 += asm2.feed(Event("tool_call", call=c1))
+        ev2 += asm2.feed(Event("content", "Cut off"))
+        ev2 += asm2.finish({"finish": "length", "completion_tokens": 5})
+        self.assertEqual(ev2[-1]["type"], "response.incomplete")
+        self.assertEqual(ev2[-1]["response"]["output"][-1]["status"], "incomplete")
+
+    def test_announced_function_call_without_arg_deltas_serializes_arguments_and_skips_empty_deltas(self):
+        for args in ({}, {"cmd": "ls"}):
+            with self.subTest(args=args):
+                asm = Assembler({"model": "m"}, "m", 10, {}, False)
+                call = ToolCall(name="exec_command", arguments=args, id="call_empty")
+                events = list(asm.start())
+                events += asm.feed(Event("tool_start", call=call))
+                self.assertEqual(asm.feed(Event("tool_args", "", call=call)), [])
+                events += asm.feed(Event("tool_call", call=call))
+                events += asm.finish({"finish": "stop", "completion_tokens": 4})
+                deltas = [e["delta"] for e in events if e["type"] == "response.function_call_arguments.delta"]
+                self.assertEqual(deltas, [json.dumps(args, ensure_ascii=False)])
+                fc, = events[-1]["response"]["output"]
+                self.assertEqual((fc["status"], json.loads(fc["arguments"])), ("completed", args))
+
+        # Already-streamed arguments are not emitted a second time on tool_call.
+        asm = Assembler({"model": "m"}, "m", 10, {}, False)
+        call = ToolCall(name="exec_command", arguments={"cmd": "ls"}, id="call_streamed")
+        events = list(asm.start())
+        events += asm.feed(Event("tool_start", call=call))
+        events += asm.feed(Event("tool_args", '{"cmd":"ls"}', call=call))
+        events += asm.feed(Event("tool_call", call=call))
+        events += asm.finish({"finish": "stop", "completion_tokens": 4})
+        deltas = [e["delta"] for e in events if e["type"] == "response.function_call_arguments.delta"]
+        self.assertEqual(deltas, ['{"cmd":"ls"}'])
+
+    def test_collect_empty_or_ping_only_stream_raises_value_error(self):
+        for seq in ([], [None, None]):
+            with self.subTest(seq=seq):
+                with self.assertRaises(ValueError):
+                    collect(seq)
 
 
 class NoLeakedSampler(unittest.TestCase):
@@ -617,6 +804,87 @@ class ToolRoundTrip(Server):
         self.assertEqual([c["function"]["name"] for c in msgs[1]["tool_calls"]],
                          ["multi_agent_v1.spawn_agent", "apply_patch"])
 
+    def test_tool_choice_forces_named_function_namespace_custom_and_required(self):
+        tools = [
+            *TOOLS,
+            {"type": "namespace", "name": "multi_agent_v1", "description": "Agents.", "tools": [
+                {"type": "function", "name": "spawn_agent",
+                 "parameters": {"type": "object", "properties": {"message": {"type": "string"}}}}]},
+            {"type": "custom", "name": "apply_patch", "description": "Edit files."},
+        ]
+        # 1) Thinking off + named function tool_choice appends forced opening to prompt and emits function_call.
+        self.engine.scripts = [self.tok.encode(
+            "<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call><|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        for stream in (False, True):
+            code, r = self.post({
+                "model": "m", "input": "list files", "tools": tools, "stream": stream,
+                "reasoning": {"effort": "none"},
+                "tool_choice": {"type": "function", "name": "exec_command"},
+            })
+            self.assertEqual(code, 200, r)
+            self.assertTrue(self.tok.decode(self.engine.last_prompt).endswith("<tool_call>\n<function=exec_command>\n"))
+            final = r[-1]["response"] if stream else r
+            call, = [o for o in final["output"] if o["type"] == "function_call"]
+            self.assertEqual((call["name"], json.loads(call["arguments"]), call["status"]),
+                             ("exec_command", {"cmd": "ls"}, "completed"))
+
+        # 2) Named namespaced function tool_choice forces `namespace.name` and restores namespace on output.
+        self.engine.scripts = [self.tok.encode(
+            "<parameter=message>\nhi\n</parameter>\n</function>\n</tool_call><|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        code, r = self.post({
+            "model": "m", "input": "spawn", "tools": tools, "reasoning": {"effort": "none"},
+            "tool_choice": {"type": "function", "name": "spawn_agent", "namespace": "multi_agent_v1"},
+        })
+        self.assertEqual(code, 200, r)
+        self.assertTrue(self.tok.decode(self.engine.last_prompt).endswith(
+            "<tool_call>\n<function=multi_agent_v1.spawn_agent>\n"))
+        call, = r["output"]
+        self.assertEqual((call["type"], call["namespace"], call["name"], json.loads(call["arguments"])),
+                         ("function_call", "multi_agent_v1", "spawn_agent", {"message": "hi"}))
+
+        # 3) Custom tool_choice forces custom tool and returns custom_tool_call item.
+        self.engine.scripts = [self.tok.encode(
+            "<parameter=input>\n*** Begin Patch\n</parameter>\n</function>\n</tool_call><|im_end|>",
+            parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        code, r = self.post({
+            "model": "m", "input": "patch", "tools": tools, "reasoning": {"effort": "none"},
+            "tool_choice": {"type": "custom", "name": "apply_patch"},
+        })
+        self.assertEqual(code, 200, r)
+        self.assertTrue(self.tok.decode(self.engine.last_prompt).endswith("<tool_call>\n<function=apply_patch>\n"))
+        call, = r["output"]
+        self.assertEqual((call["type"], call["name"], call["input"], call["status"]),
+                         ("custom_tool_call", "apply_patch", "*** Begin Patch", "completed"))
+
+        # 4) Thinking on + tool_choice="required" injects the forced opening right after </think>.
+        self.engine.turns = 0
+        self.engine.scripts = [
+            self.tok.encode("Need a tool.\n</think>\n\nNo call.<|im_end|>", parse_special=True),
+            self.tok.encode("exec_command>\n<parameter=cmd>\npwd\n</parameter>\n</function>\n</tool_call><|im_end|>",
+                            parse_special=True),
+        ]
+        self.engine.script = self.engine.scripts[0]
+        code, r = self.post({"model": "m", "input": "where am i", "tools": tools, "tool_choice": "required"})
+        self.assertEqual(code, 200, r)
+        self.assertTrue(self.tok.decode(self.engine.last_prompt).endswith("<tool_call>\n<function="))
+        calls = [o for o in r["output"] if o["type"] == "function_call"]
+        self.assertEqual(len(calls), 1, r["output"])
+        self.assertEqual((calls[0]["name"], json.loads(calls[0]["arguments"])), ("exec_command", {"cmd": "pwd"}))
+
+        # 5) Object form tool_choice={"type": "none"} omits tools from the rendered prompt.
+        self.engine.turns = 0
+        self.engine.scripts = [self.tok.encode("Plain answer.<|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        code, r = self.post({
+            "model": "m", "input": "hi", "tools": tools, "reasoning": {"effort": "none"},
+            "tool_choice": {"type": "none"},
+        })
+        self.assertEqual(code, 200, r)
+        self.assertNotIn("<tools>", self.tok.decode(self.engine.last_prompt))
+
 
 class JsonFormatWithTools(Server):
     """#782: Codex's review request carries an `additional_tools` item, tools, and `text.format` json_schema together.
@@ -669,6 +937,22 @@ class JsonFormatWithTools(Server):
         self.script_with('</think>\n\n{"outcome": 3}<|im_end|>')
         code, r = self.post(self.request())
         self.assertEqual((code, r["error"]["code"]), (502, "structured_output_failed"))
+
+    def test_text_between_multiple_tool_calls_stays_in_order(self):
+        self.script_with(
+            "</think>\n\nFirst.\n<tool_call>\n<function=exec_command>\n<parameter=cmd>\nls\n</parameter>\n</function>\n"
+            "</tool_call>\nMiddle.\n<tool_call>\n<function=exec_command>\n<parameter=cmd>\npwd\n</parameter>\n"
+            "</function>\n</tool_call><|im_end|>"
+        )
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                code, r = self.post(self.request(stream=stream))
+                self.assertEqual(code, 200, r)
+                final = r if not stream else r[-1]["response"]
+                self.assertEqual([o["type"] for o in final["output"]],
+                                 ["message", "function_call", "message", "function_call"])
+                self.assertEqual(final["output"][0]["content"][0]["text"].strip(), "First.")
+                self.assertEqual(final["output"][2]["content"][0]["text"].strip(), "Middle.")
 
 
 class ThreadTitle(Server):

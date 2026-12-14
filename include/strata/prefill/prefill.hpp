@@ -189,11 +189,15 @@ public:
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
-    /// DFlash2 prompt taps (CUDA / HIP, single stage): before `run`, ask for the completed output of each layer in `layers` (zero-based; the
+    /// DFlash2 prompt taps (CUDA / HIP; Xolotl: on every stage of a layer split, each with its own layers): before `run`, ask for the completed output of each layer in `layers` (zero-based; the
     /// mean of the hc streams) for the prompt rows at positions >= `first_pos`, at most `cap_rows` rows per chunk (a staging buffer of
     /// cap_rows x layers x n_embd floats is allocated at the first chunk).  After each chunk that has such rows, on_taps(taps
     /// [rows][layers][n_embd] device, rows, first position, err) runs with the stream synchronized.  clear_taps frees the staging.
-    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows) { tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; }
+    /// `block_input` (Xolotl --draft-tap block-input): `layers` are the tapped layers themselves (target + 1, core/tap_plan.hpp) and the
+    /// row is that layer's attention input; otherwise each layer's completed output.
+    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows, bool block_input = false) {
+        tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; tap_block_ = block_input;
+    }
     void clear_taps();
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
@@ -301,6 +305,7 @@ private:
 
     int64_t stage_lb_ = 0, stage_le_ = -1;
     std::vector<int> tap_layers_;
+    bool tap_block_ = false;   ///< set_taps(..., block_input)
     int64_t tap_first_ = 0, tap_cap_ = 0;
     float* tap_dev_ = nullptr;
     Prefill* next_ = nullptr;

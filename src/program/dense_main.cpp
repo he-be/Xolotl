@@ -46,6 +46,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <fstream>
+#include <sstream>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -125,6 +127,9 @@ void usage() {
                  "                  host RAM (one address range, read over PCIe only once the context passes N); auto = every\n"
                  "                  cell that fits beside the weights.  Full attention reads every cell, so past N each token\n"
                  "                  costs the spilled bytes over PCIe (about 1 ms per 24 MB).  0 = all in VRAM (the default).\n"
+                 "  --lora F [--lora-scale S]: a llama.cpp LoRA adapter GGUF (rank <= 16) applied at run time.  Repeat it to\n"
+                 "                  stack adapters (each --lora-scale applies to the --lora before it; --lora-scaled F S sets both).\n"
+                 "  --looped F: a Looped-Qwen3.8 retrofit adapter (tools/looped/looped_to_gguf.py): core layers re-run T times.\n"
                  "  --vram-reserve-mib N: leave N MiB of VRAM free for another program (the vision encoder) when budgeting.\n"
                  "  --prompt-chunk N feeds the prompt N tokens at a time through MMQ instead of 8 at a time through\n"
                  "  the GEMVs (0 is the default; --no-prefill forces the old path).  The chunked path reads the KV\n"
@@ -523,7 +528,9 @@ int selftest() {
                     report(nm, dm, 0.5);
                     Diff dd{}; dd.abs = old_abs;
                     std::snprintf(nm, sizeof nm, "%s window vs old kernel", f.name);
-                    report(nm, dd, 1e-4);
+                    // the tensor-core flash decode (default; STRATA_DENSE_TC_ATTN=0 = off) works in half: ~1e-3, like the tc chunk
+                    const char* tce = std::getenv("STRATA_DENSE_TC_ATTN");
+                    report(nm, dd, (tce && tce[0] == '0') ? 1e-4 : 5e-3);
                     cudaFree(dqw); cudaFree(dow); cudaFree(do1); cudaFree(dold); cudaFree(dscr8);
                 }
                 cudaFree(dq); cudaFree(dkf); cudaFree(dvf); cudaFree(dk); cudaFree(dv); cudaFree(dout); cudaFree(dscr);
@@ -700,7 +707,8 @@ int argmax_of(const std::vector<float>& v) { return (int) (std::max_element(v.be
 // separated token ids.  Every position goes through run() in kMaxCols columns with all logits; out.tsv has one row per
 // position: pos, argmax, then the 64 most likely `id:logp` (natural log).  Honours --layer-schedule via
 // XOLOTL_LAYER_SCHEDULE.
-int logits_model(const std::string& gguf, const std::string& ids_path, const std::string& out_path, const std::string& kv) {
+int logits_model(const std::string& gguf, const std::string& ids_path, const std::string& out_path, const std::string& kv,
+                 long long kv_resident = 0) {
     using strata::core::Logits;
     std::vector<int32_t> ids;
     {
@@ -715,6 +723,7 @@ int logits_model(const std::string& gguf, const std::string& ids_path, const std
     std::string err;
     strata::core::DenseOptions opt;
     opt.kv = kv;
+    opt.kv_resident = kv_resident;            // --kv-resident N: parity of the spilled K/V path against all-VRAM
     if (!m.load(gguf, (int64_t) ids.size() + 64, err, opt)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     std::FILE* out = std::fopen(out_path.c_str(), "w");
     if (!out) { std::fprintf(stderr, "logits: cannot write %s\n", out_path.c_str()); return 2; }
@@ -737,7 +746,7 @@ int logits_model(const std::string& gguf, const std::string& ids_path, const std
     // (chunks of prefill_chunk() tokens, as served).  Compare against the reference by position (hf_ref_logits compare).
     if (const char* ps = std::getenv("XOLOTL_LOGITS_PREFILL"); ps && std::atoi(ps) > 0) {
         const size_t stride = (size_t) std::atoi(ps);
-        if (!m.prefill_setup(0, err)) { std::fprintf(stderr, "prefill_setup: %s\n", err.c_str()); return 1; }
+        if (!m.prefill_setup(std::getenv("XOLOTL_LOGITS_CHUNK") ? std::atoll(std::getenv("XOLOTL_LOGITS_CHUNK")) : 0, err)) { std::fprintf(stderr, "prefill_setup: %s\n", err.c_str()); return 1; }
         size_t rows = 0;
         for (size_t p = stride - 1; p < ids.size(); p += stride) {
             m.reset();
@@ -757,6 +766,63 @@ int logits_model(const std::string& gguf, const std::string& ids_path, const std
     }
     std::fclose(out);
     std::fprintf(stderr, "logits: %zu positions -> %s\n", ids.size(), out_path.c_str());
+    return 0;
+}
+
+// ---- xolotl `xolotl-dense --wsp-capture <model.gguf> <traces.txt> <out.bin> [--lora F --lora-scale S]`: weight-space-
+// programming capture (Concept Country's recipe).  traces.txt: one trace per line, `id:cat` pairs (cat 0 = prompt / answer,
+// 1 = think token, 2 = think token in the pre-</think> region).  Every trace goes through prefill() once; out.bin holds
+// the per-slot sums DenseModel::wsp_dump() writes (tools/wsp/wsp_fit.py reads it).
+int wsp_capture(const std::string& gguf, const std::string& in_path, const std::string& out_path, const std::string& lora,
+                float lora_scale) {
+    using strata::core::Logits;
+    std::vector<std::vector<int32_t>> ids;
+    std::vector<std::vector<int8_t>> cats;
+    size_t longest = 0;
+    {
+        std::ifstream f(in_path);
+        if (!f) { std::fprintf(stderr, "wsp: cannot read %s\n", in_path.c_str()); return 2; }
+        std::string line;
+        while (std::getline(f, line)) {
+            std::istringstream ss(line);
+            std::string tok;
+            std::vector<int32_t> a;
+            std::vector<int8_t> c;
+            while (ss >> tok) {
+                const size_t k = tok.find(':');
+                a.push_back((int32_t) std::atol(tok.substr(0, k).c_str()));
+                c.push_back(k == std::string::npos ? 0 : (int8_t) std::atoi(tok.c_str() + k + 1));
+            }
+            if (a.empty()) continue;
+            longest = std::max(longest, a.size());
+            ids.push_back(std::move(a));
+            cats.push_back(std::move(c));
+        }
+    }
+    if (ids.empty()) { std::fprintf(stderr, "wsp: no traces\n"); return 2; }
+    strata::core::DenseModel m;
+    std::string err;
+    strata::core::DenseOptions opt;
+    opt.kv = "fp16";
+    opt.lora = lora;
+    opt.lora_scale = lora_scale;
+    if (!m.load(gguf, (int64_t) longest + 64, err, opt)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    if (!m.prefill_setup(0, err)) { std::fprintf(stderr, "prefill_setup: %s\n", err.c_str()); return 1; }
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t tokens = 0;
+    for (size_t k = 0; k < ids.size(); ++k) {
+        m.reset();
+        if (!m.wsp_set(cats[k].data(), (int64_t) cats[k].size(), err) ||
+            !m.prefill(ids[k].data(), (int64_t) ids[k].size(), Logits::None, err)) { std::fprintf(stderr, "wsp: trace %zu: %s\n", k, err.c_str()); return 1; }
+        tokens += ids[k].size();
+        if ((k + 1) % 16 == 0 || k + 1 == ids.size()) {
+            m.sync(err);
+            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "wsp: %zu/%zu traces, %zu tokens, %.0f tok/s\n", k + 1, ids.size(), tokens, tokens / dt);
+        }
+    }
+    if (!m.wsp_dump(out_path, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    std::fprintf(stderr, "wsp: wrote %s\n", out_path.c_str());
     return 0;
 }
 
@@ -952,10 +1018,24 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") return selftest();
         if (std::string(argv[i]) == "--logits") {
-            if (i + 3 >= argc) { std::fprintf(stderr, "usage: xolotl-dense --logits <model.gguf> <ids.txt> <out.tsv> [--kv K]\n"); return 2; }
+            if (i + 3 >= argc) { std::fprintf(stderr, "usage: xolotl-dense --logits <model.gguf> <ids.txt> <out.tsv> [--kv K] [--kv-resident N]\n"); return 2; }
             std::string kv = "fp16";
-            for (int j = i + 4; j + 1 < argc; ++j) if (std::string(argv[j]) == "--kv") kv = argv[j + 1];
-            return logits_model(argv[i + 1], argv[i + 2], argv[i + 3], kv);
+            long long kvr = 0;
+            for (int j = i + 4; j + 1 < argc; ++j) {
+                if (std::string(argv[j]) == "--kv") kv = argv[j + 1];
+                if (std::string(argv[j]) == "--kv-resident") kvr = std::atoll(argv[j + 1]);
+            }
+            return logits_model(argv[i + 1], argv[i + 2], argv[i + 3], kv, kvr);
+        }
+        if (std::string(argv[i]) == "--wsp-capture") {
+            if (i + 3 >= argc) { std::fprintf(stderr, "usage: xolotl-dense --wsp-capture <model.gguf> <traces.txt> <out.bin> [--lora F --lora-scale S] (more adapters: STRATA_DENSE_LORA_MORE)\n"); return 2; }
+            std::string lora;
+            float ls = 1.0f;
+            for (int j = i + 4; j + 1 < argc; ++j) {
+                if (std::string(argv[j]) == "--lora") lora = argv[j + 1];
+                if (std::string(argv[j]) == "--lora-scale") ls = (float) std::atof(argv[j + 1]);
+            }
+            return wsp_capture(argv[i + 1], argv[i + 2], argv[i + 3], lora, ls);
         }
         if (std::string(argv[i]) == "--check") {
             bool mtp = false;
@@ -985,6 +1065,9 @@ int main(int argc, char** argv) {
     std::string draft_vocab;                           // xolotl: --draft-vocab <file of int32 token ids>, MTP shortlist head
     bool draft_max_set = false;
     bool vision = false;                               // --vision: GENI requests (image embeddings + M-RoPE table)
+    std::vector<strata::core::DenseOptions::LoraSpec> lora_specs;   // xolotl: --lora <adapter.gguf> [--lora-scale S], repeatable
+    float lora_scale_pending = 1.0f;                   // a --lora-scale given before any --lora (the old CLI allowed it)
+    std::string looped_path;                           // xolotl: --looped <adapter.gguf> (Looped-Qwen3.8 retrofit)
     long long kv_resident = 0;                         // --kv-resident N|auto: KV cells per head in VRAM (0 = all, -1 = auto)
     std::string layer_schedule;                        // xolotl --layer-schedule "0-3,4-27,4-27,28-31" (empty = the file's)
     int vram_reserve_mib = 0;                          // --vram-reserve-mib N: VRAM left for another program (the encoder)
@@ -1010,6 +1093,16 @@ int main(int argc, char** argv) {
         else if (a == "--layer-schedule") layer_schedule = next("--layer-schedule");
         else if (a == "--vram-reserve-mib") vram_reserve_mib = std::max(0, std::atoi(next("--vram-reserve-mib")));
         else if (a == "--draft-vocab") draft_vocab = next("--draft-vocab");
+        else if (a == "--lora") lora_specs.push_back({next("--lora"), lora_scale_pending});
+        else if (a == "--lora-scale") {
+            const float v = (float) std::atof(next("--lora-scale"));
+            if (lora_specs.empty()) lora_scale_pending = v; else lora_specs.back().scale = v;
+        }
+        else if (a == "--lora-scaled") {
+            const std::string f = next("--lora-scaled");
+            lora_specs.push_back({f, (float) std::atof(next("--lora-scaled"))});
+        }
+        else if (a == "--looped") looped_path = next("--looped");
         else if (a == "--ngram-n") ngram_n = std::atoi(next("--ngram-n"));
         else if (a == "--ngram-max") ngram_max = std::atoi(next("--ngram-max"));
         else if (a == "--ngram-min") ngram_min = std::atoi(next("--ngram-min"));
@@ -1065,7 +1158,14 @@ int main(int argc, char** argv) {
     opt.kv = kv_type;
     opt.kv_resident = kv_resident;
     opt.vram_reserve_mib = vram_reserve_mib;
+    opt.prompt_chunk = prompt_chunk > 0 ? prompt_chunk : 0;   // -1 (--no-prefill) and 0 both reserve the default
     opt.layer_schedule = layer_schedule;
+    if (!lora_specs.empty()) {
+        opt.lora = lora_specs[0].path;
+        opt.lora_scale = lora_specs[0].scale;
+        opt.more_loras.assign(lora_specs.begin() + 1, lora_specs.end());
+    } else opt.lora_scale = lora_scale_pending;      // STRATA_DENSE_LORA keeps its own scale variable
+    opt.looped = looped_path;
     if (use_df2) { opt.spec_snapshots = true; opt.taps = df2.tap_layers(); }
     // XOLOTL_TAP_DUMP=<file> (research only, off by default): every request appends its prompt's tap rows (the residual
     // after each XOLOTL_TAP_LAYERS layer, e.g. 1,16,31,46,61) to the file, for offline drafter acceptance runs
@@ -1127,6 +1227,10 @@ int main(int argc, char** argv) {
         auto embed = [df2_stage, E](const int32_t*, int n, float* out, cudaStream_t cs) {
             cudaMemcpyAsync(out, df2_stage, (size_t) n * E * sizeof(float), cudaMemcpyHostToDevice, cs);
         };
+        if (model.hadamard_folded()) {
+            std::fprintf(stderr, "xolotl-dense: --dflash2 is not supported on a prism.hadamard file (Bonsai); use --mtp\n");
+            return 1;
+        }
         if (!df2.bind_raw(embed, model.head_weights(), model.head_type(), model.head_rows(), {}, err) ||
             !df2.prepare(model.run_taps(), err)) {
             std::fprintf(stderr, "xolotl-dense: %s\n", err.c_str());

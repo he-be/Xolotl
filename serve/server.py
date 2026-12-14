@@ -131,7 +131,7 @@ def rttime_limit_note() -> str:
         return ""
     return (f"This session has a real-time CPU limit (RLIMIT_RTTIME hard limit {hard}; the desktop's audio system sets "
             "it to 0 when rtkit is not installed). Linux can then end a program with signal 9 for no visible reason. "
-            "Install rtkit, or start Strata outside the desktop session's limits, for example: "
+            "Install rtkit, or start Xolotl outside the desktop session's limits, for example: "
             "systemd-run --user --collect -p LimitRTTIME=infinity -- strata serve ...")
 
 
@@ -168,7 +168,7 @@ def listen_problem(host: str, port: int, e: OSError) -> str:
     import errno
     code = getattr(e, "winerror", None) or e.errno
     if code in (errno.EADDRINUSE, 10048):
-        return (f"port {port} is already in use - is Strata (or another server) already running? "
+        return (f"port {port} is already in use - is Xolotl (or another server) already running? "
                 f"Close it, or start this one with a different --port")
     what = e.strerror or str(e)
     if code in (10013, errno.EACCES):
@@ -209,6 +209,24 @@ def write_temporary(path: Path, parts: list) -> None:
 
 WATCH_CLIENT_S = 0.002  # how often a request looks for its client's hang-up (and its engine read for a cancel)
 SVR1 = 0x31525653      # an embeddings-file record that names a picture the engine holds (header only, no rows)
+
+
+def sve_record_rows(path) -> list:
+    """The rows of each record of a strata-vision embeddings file (a native video: one record per 2-frame chunk)."""
+    if path is None:
+        raise ValueError("a video must be sent with its bytes (it is never held by reference)")
+    rows = []
+    with open(path, "rb") as f:
+        while True:
+            hdr = f.read(20)
+            if len(hdr) < 20:
+                break
+            tag, n, _nx, _ny, width = struct.unpack("<5i", hdr)
+            rows.append(n)
+            f.seek(n * width * 4, 1)
+    if not rows:
+        raise ValueError("the video's encoding has no records")
+    return rows
 
 
 class ImageCacheMiss(ValueError):
@@ -1184,7 +1202,7 @@ class StrataEngine:
             env = {**(env or os.environ), "STRATA_CANCEL_FD": str(cancel_read)}
             cancel_spawn["pass_fds"] = (cancel_read,)
         try:
-            self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+            self.proc = popen("the Xolotl engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env,
                               **cancel_spawn, **pin)
         except BaseException:                                  # nothing started: the narrator stops, the log handle goes back
@@ -3351,7 +3369,7 @@ class StrataEngine:
             try:
                 self.proc.wait(timeout=ENGINE_KILL_WAIT_S)
             except subprocess.TimeoutExpired:
-                raise EngineStuck("Strata is still releasing GPU/RAM; retry unloading after it exits") from None
+                raise EngineStuck("Xolotl is still releasing GPU/RAM; retry unloading after it exits") from None
         except OSError:
             pass
         finally:
@@ -3579,6 +3597,13 @@ class Vision:
             args += ["--max-tokens", str(limit)]
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
             args += ["--min-tokens", str(cfg["min_tokens"])]
+        if cfg.get("video") == "native" or cfg.get("video_mode") == "native":
+            # local: the frontend already re-encoded the video at exactly the rate its chunk count was planned for
+            # (video_fps, or sparser for a long video: video_max_frames over the duration), so the reader takes EVERY
+            # frame of that file ("0" = the file's own rate).  Passing video_fps here made the reader resample a long
+            # video's sparse file back up to 2 fps (a 17-min clip: 1035 chunks read vs 384 planned -> "the prompt and its
+            # images do not match", 7 Dec).
+            args += ["--video-fps", "0"]
         return args
 
     def persistence_namespace(self) -> str:
@@ -4464,7 +4489,7 @@ def hip_no_card_message(devices: list[dict]) -> str:
     """The plain line when the engine has code for none of the computer's cards."""
     cards = ", ".join(f"{d['name'] or 'graphics card'} ({d['arch'] or 'unknown'}{', integrated' if d['integrated'] else ''})" for d in devices)
     built = next((m.group(1) for d in devices for m in [re.search(r"compiled for \(([^)]*)\)", d["cannot_run"] or "")] if m), "")
-    text = f"[strata] none of this computer's graphics cards has code in this Strata engine{f' (it is built for {built})' if built else ''}. Cards found: {cards}."
+    text = f"[strata] none of this computer's graphics cards has code in this Xolotl engine{f' (it is built for {built})' if built else ''}. Cards found: {cards}."
     note = engine_component.no_package_note([d["arch"] for d in devices])
     return text + (f" {note}" if note else "")
 
@@ -4709,6 +4734,24 @@ def vision_card_off_igpu(env: dict, archs: dict[int, str] | None = None) -> int 
     print(f"[strata] the picture reader runs on GPU {own[-1]}, not on the built-in graphics (GPU {','.join(str(i) for i in sorted(ig))}) "
           "that draws the desktop; \"vision\": {\"cuda_device\": N} chooses another card", flush=True)
     return own[-1]
+
+
+def vision_can_start_beside_engine(cfg: dict, env: dict, lazy: bool) -> bool:
+    """xolotl: True when the resident encoder may start in a thread while the engine loads - it runs on the CPU or on
+    a CUDA card (nvidia-smi numbering) the engine does not see, so it cannot race the engine's free-VRAM sizing of
+    its expert cache; and no persistent image state needs it bound into the engine's environment first."""
+    v = cfg.get("vision") or {}
+    if lazy or os.environ.get("XOLOTL_VISION_PARALLEL", "1") == "0" or env.get("STRATA_PREFIX_CACHE_DIR"):
+        return False
+    if v.get("lazy") or v.get("elastic") is True or v.get("in_engine") or cfg.get("backend") == "hip":
+        return False
+    if v.get("gpu") is False:
+        return True
+    dev = v.get("cuda_device")
+    eng = env.get("CUDA_VISIBLE_DEVICES")
+    if dev is None or not eng or env.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID":
+        return False
+    return str(dev) not in [d.strip() for d in eng.split(",")]
 
 
 def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dict:
@@ -5155,6 +5198,28 @@ class Service:
             self.reasoning_close_text = ernie.REASONING_CLOSE
             self.reasoning_wrap_up_text = ernie.REASONING_WRAP_UP
             self.answer_open_text = ernie.ANSWER_OPEN
+        elif family == "hy4":
+            # Tencent Hy4-flash: <think:opensource>...</think:opensource> then the answer, calls as GLM's form with the
+            # template's ":opensource" suffix, the turn ended by <｜hy_end:opensource｜>.  serve/hy4.py reads them as the
+            # Qwen form; the pack's own chat template renders (render_prompt maps the efforts onto its three levels)
+            from serve import hy4
+            stops = set()
+            for marker in (hy4.END, hy4.START):
+                try:
+                    got = self.tok.encode(marker, parse_special=True)
+                except Exception:                           # a tokenizer without the marker: the generic end id below
+                    continue
+                if len(got) == 1:
+                    stops.add(int(got[0]))
+            eos = (getattr(self.tok, "special_ids", None) or {}).get("eos")
+            if eos is not None:
+                stops.add(int(eos))
+            self.stop_ids = stops or self.stop_ids
+            self.parser_cls = hy4.Hy4OutputParser
+            self._force_text = hy4.to_hy4_force
+            self.reasoning_close_text = hy4.REASONING_CLOSE
+            self.reasoning_wrap_up_text = hy4.REASONING_WRAP_UP
+            self.answer_open_text = hy4.ANSWER_OPEN
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -6204,7 +6269,7 @@ class Service:
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.vision is not None
         return {
-            "service": "strata", "model": self.model,
+            "service": "strata", "service_name": "Xolotl", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
             "structured_output": {"formats": ["json_object", "json_schema"],
                                   "method": "grammar" if str((getattr(self.engine, "info", {}) or {}).get("grammar")) == "1" else "prompt_and_validate",
@@ -6245,6 +6310,11 @@ class Service:
             # ERNIE-5.5-Flash: Baidu's renderer (serve/ernie_encoding.py), its reasoning_effort low / medium / high
             from serve import ernie
             return ernie.render(messages, tools, kwargs)
+        if self.family == "hy4":
+            # Hy4-flash: the pack's own template; its efforts are no_think / high / max (serve/hy4.py), and its effort is
+            # the template's own line, so #458's effort_end does not apply
+            from serve import hy4
+            return hy4.render(self.template, messages, tools, kwargs)
         if self.family in ("inkling2", "inkling2_loop"):
             # Inkling-2-Mini's template has no generation prompt (the model writes <|message_model|> itself) and takes
             # its thinking effort as a template variable; serve/inkling.py renders it (parity-tested against the
@@ -6465,27 +6535,57 @@ class Service:
                 turn_done()
         return encoded, refs
 
+    def _marker_rows(self, ids, encoded):
+        """-> {index of a media marker in `ids`: its rows}.  A picture's <|image_pad|> (right after <|vision_start|>) takes
+        its encoding's rows; a native video's <|video_pad|> markers (one per 2-frame chunk, local) take the records of
+        that video's one encoded file in turn."""
+        pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+        start = self.tok.encode(VISION_START, parse_special=True)[0]
+        vpad = self.video_pad_id()
+        rows, k, pending = {}, 0, []
+        for j, t in enumerate(ids):
+            if j == 0 or ids[j - 1] != start or t not in (pad, vpad):
+                continue
+            if t == vpad and pending:
+                rows[j] = pending.pop(0)
+                continue
+            if pending:
+                raise ValueError("a video's chunks and its encoded records do not match")
+            if k == len(encoded):
+                raise ValueError("the prompt and its images do not match")
+            if t == vpad:
+                pending = sve_record_rows(encoded[k][0])
+                rows[j] = pending.pop(0)
+            else:
+                rows[j] = encoded[k][1]
+            k += 1
+        if k != len(encoded) or pending:
+            raise ValueError("the prompt and its images do not match")
+        return rows
+
+    def video_pad_id(self):
+        """The model's <|video_pad|> id, or None (a vocabulary without it)."""
+        if not hasattr(self, "_video_pad"):
+            got = self.tok.encode("<|video_pad|>", parse_special=True)
+            self._video_pad = got[0] if len(got) == 1 else None
+        return self._video_pad
+
     def expand_image_tokens(self, ids, encoded, ends=None):
         """Expand the template's image markers into one token per encoder row.  `ends` (a list): each picture's end
         position in the expanded prompt is appended to it (the request log)."""
         pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-        start = self.tok.encode(VISION_START, parse_special=True)[0]
         literal = self.tok.encode(IMAGE_PAD, parse_special=False)
-        out, k = [], 0
+        rows = self._marker_rows(ids, encoded)
+        out = []
         for j, t in enumerate(ids):
-            if t == pad and j > 0 and ids[j - 1] == start:
-                if k == len(encoded):
-                    raise ValueError("the prompt and its images do not match")
-                out += [pad] * encoded[k][1]
-                k += 1
+            if j in rows:
+                out += [t] * rows[j]
                 if ends is not None:
                     ends.append(len(out))
             elif t == pad:
                 out += literal
             else:
                 out.append(t)
-        if k != len(encoded):
-            raise ValueError("the prompt and its images do not match")
         return out
 
     def forget_prompt(self, ids):
@@ -6493,17 +6593,17 @@ class Service:
             self.prompts.forget(ids)
 
 
-    def _loop_guard(self, messages):
+    def _loop_guard(self, messages, cache_marker=None):
         """serve/loop_guard.py (Delta 0.94/0.95, after Project Maya): a request that answers the results of a tool call
         the model has made loop_guard_repeats times in a row with the same arguments - or one the last WINDOW calls hold
         loop_guard_window times with the same result - gets one short note after those results, for this prompt only.
         Any other request is returned as it came, so it renders exactly as before."""
-        hit = loop_guard.repeated(messages, self.loop_guard_repeats)
+        hit = loop_guard.repeated(messages, self.loop_guard_repeats, cache_marker=cache_marker)
         if hit is not None:
             names, times = hit
             print(f"[strata] loop guard: {names} repeated {times} times", flush=True)
             return messages + [{"role": self._loop_note_role(), "content": loop_guard.note(names, times)}]
-        hit = loop_guard.windowed(messages, self.loop_guard_window) if self.loop_guard_repeats else None
+        hit = loop_guard.windowed(messages, self.loop_guard_window, cache_marker=cache_marker) if self.loop_guard_repeats else None
         if hit is None:
             return messages
         names, times = hit
@@ -6548,7 +6648,7 @@ class Service:
                         part["source"] = str(image)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
-        messages = self._loop_guard(messages)            # this prompt only; the client's conversation is not changed
+        messages = self._loop_guard(messages, cache_marker=kwargs.get(CACHE_MARK_KEY))  # this prompt only; the client's conversation is not changed
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not self.thinking_model or kwargs.get("enable_thinking", True) is False):
             ids = ids + self.tok.encode(force, parse_special=True)
@@ -6617,15 +6717,13 @@ class Service:
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
             snaps = getattr(self.embeddings, "snaps", None)
             if snaps:   # the marks after the pictures move by their rows
-                pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-                start = self.tok.encode(VISION_START, parse_special=True)[0]
-                shifted, k, extra = [], 0, 0
+                marker_rows = self._marker_rows(ids, encoded)
+                shifted, extra = [], 0
                 for j, t in enumerate(ids):
                     while snaps and snaps[0] <= j:
                         shifted.append(snaps.pop(0) + extra)
-                    if t == pad and j > 0 and ids[j - 1] == start and k < len(encoded):
-                        extra += encoded[k][1] - 1
-                        k += 1
+                    if j in marker_rows:
+                        extra += marker_rows[j] - 1
                 self.embeddings.snaps = shifted + [x + extra for x in snaps]
             ids = self.expand_image_tokens(ids, encoded, None if stats is None else stats["image_ends"])
         ctx = self.engine.max_context
@@ -7539,6 +7637,13 @@ class Service:
                                 done_log.append("[strata] the reply reached max tokens while still thinking, so it has no "
                                                 "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                                 "strata-<model>.json for every request) leaves room to answer")
+                            if self.prompts is not None and raw_ids and hasattr(self.prompts, "extend"):
+                                # the ids the model sampled, for the next turn's prompt (PromptEncoder.extend: a model
+                                # need not sample BPE's split of its own text; re-encoded, the reply left the cache)
+                                try:
+                                    self.prompts.extend(list(ids), list(raw_ids))
+                                except Exception as e:      # noqa: BLE001 - reuse only: never fail a finished reply
+                                    print(f"[strata] keeping the reply's ids for the next prompt failed: {e!r}", flush=True)
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
                                 done_log.append(f"[strata] raw: {self.tok.decode(raw_ids)!r}")
                                 done_log.append(f"[strata] raw ids: {list(raw_ids)}")
@@ -8294,6 +8399,41 @@ def structured_chunks(chunks, validator):
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
+_DUMP_DIR = os.environ.get("XOLOTL_DUMP_REQUESTS", "")
+_DUMP_N = [0]
+
+
+def _dump_request(path, req):
+    """XOLOTL_DUMP_REQUESTS=<dir> (opt-in, off by default): write each chat request body as JSON, for replaying real
+    agent traffic in decode benchmarks.  Requests carrying an image / video / document block are recorded as a stub
+    (no media is ever written)."""
+    if not _DUMP_DIR:
+        return
+    try:
+        def has_media(o):
+            if isinstance(o, dict):
+                if o.get("type") in ("image", "image_url", "video", "input_image", "document"):
+                    return True
+                return any(has_media(v) for v in o.values())
+            if isinstance(o, list):
+                return any(has_media(v) for v in o)
+            return False
+        os.makedirs(_DUMP_DIR, exist_ok=True)
+        _DUMP_N[0] += 1
+        # scan the CONVERSATION only: a tool definition in `tools` legitimately carries a "type" key (e.g. a
+        # parameter named type whose enum names image/video), which a whole-request scan misread as media - Mal's
+        # 7 Dec harness session then recorded 88/88 stubs and no text at all.
+        conv = {"messages": req.get("messages"), "system": req.get("system"),
+                "input": req.get("input"), "instructions": req.get("instructions")}
+        body = {"path": path, "media": True} if has_media(conv) else {"path": path, "req": req}
+        name = os.path.join(_DUMP_DIR, f"req-{int(time.time() * 1000)}-{os.getpid()}-{_DUMP_N[0]:05d}.json")
+        with open(name + ".part", "w") as f:
+            json.dump(body, f)
+        os.replace(name + ".part", name)
+    except Exception as e:                              # a debugging aid must never fail a request
+        print(f"[strata] request dump skipped: {e}", flush=True)
+
+
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
@@ -8561,7 +8701,7 @@ def make_handler(svc: Service):
                   f"answers to (add it to \"allowed_hosts\" in the config or STRATA_ALLOWED_HOSTS, or set an API key)",
                   flush=True)
             self._json(403, {"error": {"type": "forbidden", "message":
-                             f"Host {host!r} is not allowed (DNS rebinding protection). Reaching Strata under this "
+                             f"Host {host!r} is not allowed (DNS rebinding protection). Reaching Xolotl under this "
                              f"name on purpose? Add it to \"allowed_hosts\" in the config (strata-<model>.json) or to "
                              f"the STRATA_ALLOWED_HOSTS environment variable, or set an API key (\"api_key\"), which "
                              f"turns this check off"}})
@@ -8734,6 +8874,9 @@ def make_handler(svc: Service):
             server.touch()
             try:
                 status, out, ctype = server.forward(path, body, self.headers.get("Content-Type", ""))
+            except (urllib.error.URLError, HTTPException, OSError) as e:
+                self._json(502, {"error": {"type": "server_error", "message": f"{kind} server request failed: {e}"}})
+                return
             finally:
                 server.touch()
             self._raw(status, out, ctype)
@@ -9184,7 +9327,8 @@ def make_handler(svc: Service):
                                  "display_name": getattr(svc, "display_name", None),
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "asleep": svc._asleep(), "service": "strata"})
+                                 "loaded": svc.loaded(), "asleep": svc._asleep(), "service": "strata",
+                                 "service_name": "Xolotl"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -9411,6 +9555,7 @@ def make_handler(svc: Service):
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req, self.client_address[0] if self.client_address else None,
                                                     self.headers.get("User-Agent"))
+                    _dump_request(path, req)
                 if path == "/v1/responses":
                     self._responses(req)
                 elif path.startswith("/slots/"):
@@ -9556,7 +9701,7 @@ def make_handler(svc: Service):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
-                props["build_info"] = "Strata " + str(version)
+                props["build_info"] = "Xolotl " + str(version)
             self._json(200, props)
 
         def _control_body(self) -> bool:
@@ -9601,7 +9746,7 @@ def make_handler(svc: Service):
                 self._json(415, {"error": {"message": "send application/json"}})
                 return False
             if self._foreign_origin():
-                self._json(403, {"error": {"message": f"{what} only from Strata's own page (or an origin in the "
+                self._json(403, {"error": {"message": f"{what} only from Xolotl's own page (or an origin in the "
                                                       f"config's trusted_origins)"}})
                 return False
             return True
@@ -9908,7 +10053,7 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
-                ids, thinking, tools, max_new, asm, validator, req = self._responses_prepare(req, cancel)
+                ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
             except ClientGone:
                 self._note(outcome="disconnected")
                 return
@@ -9925,7 +10070,7 @@ def make_handler(svc: Service):
             def events():
                 yield from asm.start()
                 done = None
-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel):
+                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
                     if kind == "ping":
                         yield None
                     elif kind == "event":
@@ -10031,16 +10176,17 @@ def make_handler(svc: Service):
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
+            force = svc.force_text(forced_call(req.get("tool_choice"), tools))
             try:
                 try:
-                    ids, thinking, max_new = svc.prepare(messages, shown, kw, req.get("max_output_tokens") or 0, req=req,
-                                                          cancel=cancel)
+                    ids, thinking, max_new = svc.prepare(messages, shown, kw, req.get("max_output_tokens") or 0,
+                                                         force=force, req=req, cancel=cancel)
                 except ValueError:
                     if shown is tools:
                         raise
                     shown = tools                            # too long with the kept tools: the request as sent
-                    ids, thinking, max_new = svc.prepare(messages, shown, kw, req.get("max_output_tokens") or 0, req=req,
-                                                          cancel=cancel)
+                    ids, thinking, max_new = svc.prepare(messages, shown, kw, req.get("max_output_tokens") or 0,
+                                                         force=force, req=req, cancel=cancel)
             except ResponsesError:
                 raise
             except ValueError as e:                          # too long for the context, an image without vision
@@ -10053,7 +10199,7 @@ def make_handler(svc: Service):
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                           "reasoning.encrypted_content" in include, validator is not None)
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
-            return ids, thinking, tools, max_new, asm, validator, req
+            return ids, thinking, tools, max_new, asm, validator, req, force
 
         def _count_tokens(self, req):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
@@ -10718,7 +10864,7 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
         for role in ("prefill", "decode"):
             rc = sp.role_cfg(cfg, spec, role)
             if arena:
-                rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
+                rc["args"] = list(rc.get("args") or []) + ["--shared-expert-arena", arena]
             if role == "prefill":
                 warn_budget_over_ram(engine_args(rc) if "args" in rc else [])
             engines[role] = StrataEngine(exe, engine_args(rc) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
@@ -10822,6 +10968,37 @@ def default_model_name(cfg: dict) -> str:
     return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
 
 
+# Qwen M-RoPE families (Qwen3-VL style vision: <|video_pad|>, a 2-frame chunk carries no temporal M-RoPE position).
+# A video part for them is read as timestamped frames, the layout that describes it correctly.
+QWEN_MROPE_ARCHS = ("qwen4exp", "qwen35moe")
+
+
+def video_mode(cfg: dict) -> str | None:
+    """How a request's video part is read: "av" (an omni encoder's mtmd, `vision.av`), "frames" (the Qwen M-RoPE
+    layout: "<t seconds>" + a picture per frame), "native" (the 2-frame <|video_pad|> chunks), or None (left out, as
+    before).  `vision.video_mode` says it outright; without it Qwen4 (qwen4exp) gets "native" (the reference layout, 6 Dec:
+    Mal), the other Qwen M-RoPE families "frames", and every other model keeps what its config asked for (native only when
+    `vision.video` is "native").  With "native" a video the native path cannot prepare falls back to frames (frontend)."""
+    vision = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None
+    if vision is None:
+        return None
+    if vision.get("av"):
+        return "av"
+    mode = vision.get("video_mode")
+    if mode is None and vision.get("video") == "native":   # the older knob, still an explicit native request
+        mode = "native"
+    if mode is not None:
+        if mode not in ("frames", "native"):
+            raise ValueError(f'vision.video_mode must be "frames" or "native", not {mode!r}')
+        return mode
+    arch = cfg.get("arch") or "qwen4exp"
+    if arch == "qwen4exp":
+        return "native"
+    if arch in QWEN_MROPE_ARCHS:
+        return "frames"
+    return "native" if vision.get("video") == "native" else None
+
+
 def with_current_reader(cfg: dict, package: Path) -> dict:
     """The picture reader (vision "exe", "cpu_exe") is written into the run config as an absolute path inside the engine package's folder,
     and that folder is named after the engine version: after an engine update, or in a container made for another card, the path is gone
@@ -10882,6 +11059,51 @@ def keep_cut_tool_calls_setting(cfg: dict) -> bool:
     if not isinstance(keep, bool):
         raise SystemExit(f"[strata] config \"keep_cut_tool_calls\" must be true or false, not {keep!r}")
     return keep
+
+
+def _force_kill_engine_procs(*targets, wait_timeout: float = ENGINE_TERM_WAIT_S) -> None:
+    """Second Ctrl+C during shutdown: SIGKILL any still-running engine/sidecar process (including split and replica
+    sub-engines) and wait briefly for it to exit so page-cache eviction sees it gone."""
+    from serve import cache_drop
+    procs = cache_drop.engine_processes(*targets)
+    for proc in procs:
+        try:
+            poll = getattr(proc, "poll", None)
+            if not callable(poll) or poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+    try:
+        for proc in procs:
+            try:
+                poll = getattr(proc, "poll", None)
+                wait = getattr(proc, "wait", None)
+                if callable(wait) and (not callable(poll) or poll() is None):
+                    wait(timeout=wait_timeout)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    except KeyboardInterrupt:
+        pass
+
+
+def _run_shutdown_closers(closers, engine, vision=None, *, env=None, advise=None) -> None:
+    """Run shutdown closers, force-killing remaining engine processes on a second Ctrl+C, then release the model files'
+    page cache once the engine has exited (opt-in via STRATA_DROP_CACHE_ON_EXIT=1)."""
+    try:
+        for close in filter(None, closers):
+            try:
+                close()
+            except KeyboardInterrupt:                   # a second Ctrl+C: don't wait for the engine to free its memory
+                _force_kill_engine_procs(engine, vision)
+    finally:
+        try:
+            from serve import cache_drop
+            cache_drop.drop_after_exit(engine, env=env, advise=advise,
+                                       extra=(vision,) if vision is not None else ())
+        except KeyboardInterrupt:
+            pass
+        except Exception as e:  # noqa: BLE001 - never block the exit
+            print(f"[strata] could not release the model files' cache: {e}", flush=True)
 
 
 def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
@@ -11122,6 +11344,14 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         except (OSError, ValueError):
             pass
         tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+    if a.engine == "strata" and not cfg.get("arch") and (tpath / "vocab.json").exists():
+        from serve import hy4 as _hy4
+        if _hy4.is_hy4_template(tpath / "chat_template.jinja"):
+            # Hy4-flash's tokenizer is DeepSeek-shaped (pre "deepseek3") but its turn format is its own: served as deepseek41
+            # it got DeepSeek's template and wrote mangled calls (serve/hy4.py)
+            cfg["arch"] = "hy4"
+            print("[strata] the config names no \"arch\" and this pack's chat template is Hy4's: serving it as hy4 (its end token, "
+                  "tool calls and effort levels); add \"arch\": \"hy4\" to the config to say it outright", flush=True)
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):
         cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
         print(f"[strata] the config names no \"arch\" and this tokenizer is DeepSeek's: serving it as {cfg['arch']} (its end token, DSML tool "
@@ -11145,6 +11375,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             ap.error("--engine strata needs --config")
         cfg = with_component_engine(cfg)
         vision = None
+        vision_thread = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
         env = child_env(cfg, offline=a.offline)
@@ -11174,9 +11405,21 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                 print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
-            vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                            env=vision_env(cfg, env), lazy=lazy)
-            bind_persistent_vision(env, vision)
+            vlog = open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None
+            if vision_can_start_beside_engine(cfg, env, lazy):
+                # xolotl (8 Dec): the encoder warms up (~10 s) on its own card or the CPU WHILE the engine loads, instead
+                # of before it; it cannot take the engine's VRAM there. XOLOTL_VISION_PARALLEL=0 = the old serial start.
+                vision_box: dict = {}
+                def _vision_bg():
+                    try:
+                        vision_box["v"] = Vision(vcfg, log=vlog, env=vision_env(cfg, env), lazy=lazy)
+                    except BaseException as e:      # re-raised in the main thread once the engine is up
+                        vision_box["e"] = e
+                vision_thread = threading.Thread(target=_vision_bg, name="vision-start", daemon=True)
+                vision_thread.start()
+            else:
+                vision = Vision(vcfg, log=vlog, env=vision_env(cfg, env), lazy=lazy)
+                bind_persistent_vision(env, vision)
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
         warn_budget_over_ram(engine_args(cfg) if "args" in cfg else [])      # #1080
@@ -11230,6 +11473,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         else:
             engine = StrataEngine(exe, engine_args(cfg) + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"),
                                   env=env, lazy=lazy)
+        if vision_thread is not None:                   # the encoder started beside the engine: collect it
+            vision_thread.join()
+            if "e" in vision_box:
+                raise vision_box["e"]
+            vision = vision_box["v"]
+            print("[strata] vision encoder started beside the engine (XOLOTL_VISION_PARALLEL=0: before it)", flush=True)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         engine.deep_sleep = sleep_mode
         if vision is not None and getattr(vision, "in_engine", False):
@@ -11251,9 +11500,26 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     global IMAGE_PAD, VISION_START
     IMAGE_PAD = cfg.get("image_pad") or IMAGE_PAD
     VISION_START = cfg.get("vision_start") or VISION_START   # local: the token before each picture's marker (Muse Glimmer: <|image_start|>)
-    if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("av"):   # audio / video parts to the same encoder
+    try:
+        video = video_mode(cfg)
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}")
+    if video == "av":                                   # audio / video parts to the same encoder
         from serve import frontend as _fe
         _fe.IMAGE_PARTS = _fe.IMAGE_PARTS + _fe.AV_PARTS
+    elif video == "frames":                             # local: a video as timestamped frames (Qwen M-RoPE)
+        from serve import frontend as _fe
+        _fe.IMAGE_PARTS = _fe.IMAGE_PARTS + _fe.VIDEO_PARTS
+        _fe.VIDEO_FRAMES = {k: cfg["vision"][k] for k in ("video_fps", "video_max_frames") if k in cfg["vision"]}
+        _fe.VIDEO_LOAD = Vision.load
+    elif video == "native":                             # local: Qwen native video, 2-frame chunks
+        from serve import frontend as _fe
+        _fe.IMAGE_PARTS = _fe.IMAGE_PARTS + _fe.VIDEO_PARTS
+        _fe.VIDEO_NATIVE = {k: cfg["vision"][k] for k in ("video_fps", "video_max_frames") if k in cfg["vision"]}
+        _fe.VIDEO_NATIVE["frame_max_pixels"] = (Vision.token_limit(cfg["vision"]) or 1024) * 32 * 32
+        _fe.VIDEO_FRAMES_FALLBACK = {new: cfg["vision"][old] for old, new in (("video_frames_fps", "video_fps"),
+                                     ("video_frames_max", "video_max_frames")) if old in cfg["vision"]}
+        _fe.VIDEO_LOAD = Vision.load
     # the model's own chat template (exported with its tokenizer), else the original model's
     tpl = tpath / "chat_template.jinja"
     if (cfg.get("arch") or "") == "deepseek41":
@@ -11290,7 +11556,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family(svc.model_arch if svc.model_arch in ("deepseek41", "muse-glimmer", "inkling2", "inkling2_loop", "ernie5_5")
+        svc.set_family(svc.model_arch if svc.model_arch in ("deepseek41", "muse-glimmer", "inkling2", "inkling2_loop", "ernie5_5", "hy4")
                        else None)
         requested = cfg.get("parallel")
         if requested is None:
@@ -11530,7 +11796,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                   flush=True)
         if os.name == "nt":
             print("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for Python, or run "
-                  "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Strata " + str(bound_port) + "\" "
+                  "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Xolotl " + str(bound_port) + "\" "
                   "-Direction Inbound -Protocol TCP -LocalPort " + str(bound_port) + " -Action Allow -Profile Private\n"
                   "       (and set this network to Private in Windows' network settings)", flush=True)
     if a.open and cfg.get("open_browser") is not False:   # #609: the config's "open_browser": false wins (an older
@@ -11550,10 +11816,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             ready_file.publish(ready_path, record)
         except OSError as e:
             print(f"[strata] could not write ready file ({type(e).__name__})", file=sys.stderr)
-            for close in (httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-                          hub.close if hub is not None else None):
-                if close:
-                    close()
+            _run_shutdown_closers(
+                (httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+                 hub.close if hub is not None else None),
+                engine,
+                vision,
+            )
             return 6
     if event_sink is not None:
         notify_lifecycle("ready", record)
@@ -11588,17 +11856,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         # (and holding ~1.4 GiB of VRAM) after the server that started it was gone
         closers += [v.stop for v in svc.voice_servers.values()]
         try:
-            for close in filter(None, closers):
-                try:
-                    close()
-                except KeyboardInterrupt:               # a second Ctrl+C: don't wait for the engine to free its memory
-                    if getattr(engine, "proc", None):
-                        engine.proc.kill()
-                        try:
-                            from serve import cache_drop
-                            cache_drop.drop_after_exit(engine)       # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
-                        except Exception as e:  # noqa: BLE001 - never block the exit
-                            print(f"[strata] could not release the model files' cache: {e}", flush=True)
+            _run_shutdown_closers(closers, engine, vision)
         finally:
             if ready_path is not None:
                 ready_file.remove_if_owned(ready_path, svc.instance_id)

@@ -150,6 +150,165 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 # (xolotl-lfm3-vision reads them with mtmd).  OpenAI {"type": "input_audio", "input_audio": {"data", "format"}},
 # llama.cpp {"type": "input_video", "input_video": {"data" | "url"}}, vLLM {"type": "video_url", "video_url": {"url"}}.
 AV_PARTS = ("input_audio", "input_video", "video_url")
+VIDEO_PARTS = ("input_video", "video_url")
+# Native video (local, Indra's Mirror): Qwen3-VL / Qwen4 read a video as 2-frame chunks, each written
+# "<t seconds><|vision_start|><|video_pad|>...<|vision_end|>" (t = the chunk's midpoint; the encoder merges each frame pair
+# into one grid, the 3-D patch).  Set by the server from the run config's vision section, "video": "native"
+# (+ optional "video_fps" 2, "video_max_frames" 768).  The video is re-encoded here at exactly that rate, its frames
+# scaled to the processor's budget (25,165,824 pixels over all frames, and the picture limit per frame), so the
+# number of chunks is known when the template is rendered.  VIDEO_LOAD reads a source (data:, http(s), file).
+VIDEO_NATIVE: dict | None = None
+VIDEO_LOAD = None
+VIDEO_PIXELS = 25165824           # Qwen4 video_preprocessor_config.json size.longest_edge (t x h x w budget)
+# Frame video (local, Indra's Mirror): a Qwen M-RoPE model (Qwen3-VL style vision, <|video_pad|>, no temporal M-RoPE
+# positions for native video) reads a video correctly when it arrives as ordinary pictures, one per second, each
+# preceded by "<t seconds>".  Set by the server from the run config's vision section, "video_mode": "frames" (the
+# default for qwen4exp / qwen35moe): "video_fps" 1.0, "video_max_frames" 32, the frames kept under ~300 vision tokens.
+VIDEO_FRAMES: dict | None = None
+# With native video on: the settings of the timestamped-frames fallback, used for a video the native path cannot prepare
+# (its re-encode at the exact rate fails, an odd stream); "video_frames_fps" / "video_frames_max" in the vision section.
+VIDEO_FRAMES_FALLBACK: dict | None = None
+VIDEO_FRAME_TOKENS = 300          # a frame's area budget: tokens x 32 x 32 pixels
+VIDEO_FRAME_LONG_SIDE = 640       # and its long side, whichever is smaller
+_video_cache: "OrderedDict[str, tuple]" = OrderedDict()
+_frame_cache: "OrderedDict[tuple, list]" = OrderedDict()
+_video_lock = threading.Lock()
+
+
+def _ffprobe(path: str, entries: str, extra=()) -> list[str]:
+    import subprocess
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", *extra, "-select_streams", "v:0", "-show_entries", entries,
+                            "-of", "csv=p=0", path], capture_output=True, text=True, timeout=120)
+    except FileNotFoundError:
+        raise ValueError("reading a video needs ffmpeg (ffprobe) installed") from None
+    return [x for x in r.stdout.replace("\n", ",").split(",") if x.strip()]
+
+
+def _video_items(source: str) -> list:
+    """A video source -> the template items of its chunks: "<t seconds>" text + a {"type": "video"} item per chunk; the
+    first chunk's item carries the re-encoded video (data: URL), the rest {"chunk": k} (the same encoded file's records)."""
+    import base64
+    import hashlib
+    import math
+    import subprocess
+    import tempfile
+    cfg = VIDEO_NATIVE or {}
+    data = VIDEO_LOAD(source) if VIDEO_LOAD else b""
+    if not data:
+        raise ValueError("the video could not be read")
+    key = hashlib.sha256(data).hexdigest()
+    with _video_lock:
+        if key in _video_cache:
+            _video_cache.move_to_end(key)
+            fps, n, mp4 = _video_cache[key]
+        else:
+            fps, cap = float(cfg.get("video_fps", 2.0)), int(cfg.get("video_max_frames", 768))
+            per_frame_max = int(cfg.get("frame_max_pixels", 1024 * 32 * 32))   # the picture limit (1024 tokens of 32x32)
+            with tempfile.TemporaryDirectory(prefix="xolotl-video-") as td:
+                src, out = os.path.join(td, "in"), os.path.join(td, "out.mp4")
+                Path(src).write_bytes(data)
+                try:
+                    w, h = (int(x) for x in _ffprobe(src, "stream=width,height")[:2])
+                    dur = float(_ffprobe(src, "format=duration")[0]) if _ffprobe(src, "format=duration") else \
+                        float(_ffprobe(src, "stream=duration")[0])
+                except (ValueError, IndexError) as e:
+                    if "ffmpeg" in str(e):
+                        raise
+                    raise ValueError("the video could not be read (no size or duration)") from None
+                if dur * fps > cap:                       # the processor's max_frames: a long video is sampled sparser
+                    fps = cap / dur
+                frames = max(2, 2 * math.ceil(dur * fps / 2))
+                budget = min(per_frame_max, VIDEO_PIXELS // frames)
+                sc = min(1.0, math.sqrt(budget / float(w * h)))
+                tw, th = max(32, int(w * sc) // 2 * 2), max(32, int(h * sc) // 2 * 2)
+                r = subprocess.run(["ffmpeg", "-v", "error", "-i", src, "-an", "-vf", f"fps={fps:.6f},scale={tw}:{th}",
+                                    "-frames:v", str(cap), "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p", out],
+                                   capture_output=True, text=True, timeout=900)
+                if r.returncode != 0 or not os.path.exists(out):
+                    raise ValueError("the video could not be read: " + (r.stderr.strip()[-200:] or "ffmpeg failed"))
+                cnt = _ffprobe(out, "stream=nb_read_frames", ("-count_frames",))
+                n = int(cnt[0]) if cnt and cnt[0].isdigit() else 0
+                if n < 1:
+                    raise ValueError("the video has no frames")
+                mp4 = Path(out).read_bytes()
+            _video_cache[key] = (fps, n, mp4)
+            while len(_video_cache) > 8:
+                _video_cache.popitem(last=False)
+    items = []
+    for k in range((n + 1) // 2):
+        t = (2 * k / fps + min(2 * k + 1, n - 1) / fps) / 2       # the pair's midpoint (the processor's timestamp_anchor)
+        items.append({"type": "text", "text": f"<{t:.1f} seconds>"})
+        items.append({"type": "video", "chunk": k, "chunks": (n + 1) // 2,
+                      "source": "data:video/mp4;base64," + base64.b64encode(mp4).decode() if k == 0 else None})
+    return items
+
+
+def _frame_items(source: str, settings: dict | None = None) -> list:
+    """A video source -> template items: "<t seconds>" text then an ordinary image item per sampled frame, in order.
+    The frames are scaled under the picture budget (300 vision tokens, long side 640) and capped at max_frames, evenly
+    across the duration; each is a PNG data: URL, the form the server's image path already reads."""
+    import base64
+    import hashlib
+    import math
+    import subprocess
+    import tempfile
+    cfg = settings if settings is not None else (VIDEO_FRAMES or {})
+    data = VIDEO_LOAD(source) if VIDEO_LOAD else b""
+    if not data:
+        raise ValueError("the video could not be read")
+    fps = float(cfg.get("video_fps") or 1.0)
+    if not fps > 0:
+        raise ValueError("vision.video_fps must be above zero")
+    cap = max(1, int(cfg.get("video_max_frames") or 32))
+    budget = max(32 * 32, int(cfg.get("frame_max_pixels") or VIDEO_FRAME_TOKENS * 32 * 32))
+    key = (hashlib.sha256(data).hexdigest(), fps, cap, budget)
+    with _video_lock:
+        frames = _frame_cache.get(key)
+        if frames is not None:
+            _frame_cache.move_to_end(key)
+    if frames is None:
+        with tempfile.TemporaryDirectory(prefix="xolotl-frames-") as td:
+            src = os.path.join(td, "in")
+            Path(src).write_bytes(data)
+            try:
+                size = _ffprobe(src, "stream=width,height")
+                w, h = int(size[0]), int(size[1])
+                duration = _ffprobe(src, "format=duration")
+                dur = float(duration[0]) if duration else float(_ffprobe(src, "stream=duration")[0])
+            except (ValueError, IndexError) as e:
+                if "ffmpeg" in str(e):
+                    raise
+                raise ValueError("the video could not be read (no size or duration)") from None
+            if not (w > 0 and h > 0 and dur > 0):
+                raise ValueError("the video could not be read (no size or duration)")
+            n = min(cap, max(1, int(math.floor(dur * fps + 0.5))))    # frames; a long video is sampled sparser
+            rate = n / dur                                             # evenly across the whole duration
+            scale = min(1.0, math.sqrt(budget / float(w * h)), VIDEO_FRAME_LONG_SIDE / float(max(w, h)))
+            tw, th = max(2, int(w * scale) // 2 * 2), max(2, int(h * scale) // 2 * 2)
+            try:
+                r = subprocess.run(["ffmpeg", "-v", "error", "-i", src, "-an", "-vf", f"fps={rate:.6f},scale={tw}:{th}",
+                                    "-frames:v", str(n), os.path.join(td, "f%04d.png")],
+                                   capture_output=True, text=True, timeout=900)
+            except FileNotFoundError:
+                raise ValueError("reading a video needs ffmpeg installed") from None
+            if r.returncode != 0:
+                raise ValueError("the video could not be read: " + (r.stderr.strip()[-200:] or "ffmpeg failed"))
+            files = sorted(Path(td).glob("f*.png"))
+            if not files:
+                raise ValueError("the video has no frames")
+            frames = [(k / rate, "data:image/png;base64," + base64.b64encode(f.read_bytes()).decode())
+                      for k, f in enumerate(files)]
+        with _video_lock:
+            _frame_cache[key] = frames
+            while len(_frame_cache) > 4:
+                _frame_cache.popitem(last=False)
+    items = []
+    for t, url in frames:
+        items.append({"type": "text", "text": f"<{t:.1f} seconds>"})
+        items.append({"type": "image", "source": url})
+    return items
+
 
 # Snapshot markers are private frontend metadata, never a reserved client-text character.
 # The fresh suffix is checked against all request strings before any marker is inserted.
@@ -179,6 +338,31 @@ def _with_mark(text: str, cache_marker=None) -> str:
     return text[:k] + cache_marker + text[k:]
 
 
+def _mark_content(content, cache_marker):
+    """Attach a snapshot point at the end of normalized message or tool content without defeating template trimming."""
+    if not cache_marker:
+        return content
+    if isinstance(content, str):
+        return content if content.rstrip().endswith(cache_marker) else _with_mark(content, cache_marker)
+    if isinstance(content, list):
+        idx = len(content) - 1
+        while idx >= 0 and isinstance(content[idx], dict) and content[idx].get("type") == "text" \
+                and isinstance(content[idx].get("text"), str):
+            text = content[idx]["text"]
+            if text.rstrip().endswith(cache_marker):
+                return content
+            if text.strip():
+                return content[:idx] + [{**content[idx], "text": _with_mark(text, cache_marker)}] + content[idx + 1:]
+            idx -= 1
+        if idx < len(content) - 1:
+            first_ws = idx + 1
+            return (content[:first_ws]
+                    + [{**content[first_ws], "text": _with_mark(content[first_ws]["text"], cache_marker)}]
+                    + content[first_ws + 1:])
+        return content + [{"type": "text", "text": cache_marker}]
+    return content
+
+
 def _cache_marked(part) -> bool:
     if not isinstance(part, dict):
         return False
@@ -205,7 +389,7 @@ def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER)."""
     global _NUMERIC_EFFORT, _FRACTION_EFFORT
     EFFORT.clear()
-    EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else _EFFORT_QWEN)
+    EFFORT.update(EFFORT_DEEPSEEK if family in ("deepseek41", "hy4") else _EFFORT_QWEN)   # hy4: low / medium / high / max words
     _NUMERIC_EFFORT = family == "deepseek41"
     _FRACTION_EFFORT = family in ("inkling2", "inkling2_loop")
 
@@ -241,6 +425,24 @@ def budget_effort(tokens) -> dict:
     except (TypeError, ValueError):
         return {}
     return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else EFFORT["high"]}
+
+
+VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".avi", ".mkv", ".flv", ".wmv", ".m4v", ".ts", ".mts", ".mpg", ".mpeg", ".3gp")
+
+
+def _is_video_part(part: dict) -> bool:
+    """A video part: OpenAI/vLLM/llama.cpp's video types, or (Anthropic has no video block) an "image" block whose source is
+    a video - media_type video/*, or a url / path ending in a video extension (QuetzaCodetl sends a dropped video this way,
+    {"type": "image", "source": {"type": "url", "url": "file:///abs/clip.mp4"}}, for the native video path)."""
+    if part.get("type") in VIDEO_PARTS:
+        return True
+    if part.get("type") != "image" or not isinstance(part.get("source"), dict):
+        return False
+    src = part["source"]
+    if str(src.get("media_type", "")).startswith("video/"):
+        return True
+    loc = str(src.get("url") or src.get("path") or "").split("?")[0].lower()
+    return src.get("type") in ("url", "path", None) and loc.endswith(VIDEO_EXTENSIONS)
 
 
 def _has_image(content) -> bool:
@@ -279,6 +481,22 @@ def _parts_of(content, cache_marker=None):
     items = []
     for part in content:
         if not isinstance(part, dict):
+            continue
+        if _is_video_part(part) and (VIDEO_FRAMES is not None or VIDEO_NATIVE is not None):
+            # local: a video as timestamped frames (Qwen M-RoPE), else the native 2-frame chunks
+            src = _image_source(part)
+            if VIDEO_FRAMES is not None:
+                items.extend(_frame_items(src))
+            else:
+                try:
+                    items.extend(_video_items(src))
+                except ValueError as e:
+                    if "could not be read" in str(e) or "needs ffmpeg" in str(e):
+                        raise
+                    print(f"[strata] native video could not be prepared ({e}); reading it as timestamped frames", flush=True)
+                    items.extend(_frame_items(src, VIDEO_FRAMES_FALLBACK or {}))
+            if cache_marker and _cache_marked(part):
+                items.append({"type": "text", "text": cache_marker})
             continue
         if part.get("type") in IMAGE_PARTS:
             item = {"type": "image", "source": _image_source(part)}
@@ -331,14 +549,19 @@ def _check_parts(content, path: str, kinds):
 def image_ids_of(messages: list[dict]) -> list[str | None]:
     """The pictures' client ids (vLLM's "uuid" on a content part), None where a picture has none - images_of's order."""
     return [item.get("uuid") for m in messages if isinstance(m.get("content"), list)
-            for item in m["content"] if item.get("type") == "image"]
+            for item in m["content"] if _is_media_item(item)]
 
 
 def images_of(messages: list[dict]) -> list[str]:
     """The image sources of the rendered conversation, in prompt order (the template renders one
     <|vision_start|><|image_pad|><|vision_end|> per image item, message by message)."""
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
-            for item in m["content"] if item.get("type") == "image"]
+            for item in m["content"] if _is_media_item(item)]
+
+
+def _is_media_item(item) -> bool:
+    """A picture, or the first chunk of a native video (its later chunks are records of the same encoded file)."""
+    return isinstance(item, dict) and (item.get("type") == "image" or item.get("type") == "video" and item.get("chunk") == 0)
 
 
 # #537: a literal <think> / </think> inside a message's text is plain text, not the model's reasoning markers.  The
@@ -676,10 +899,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                                TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
         out = {"role": role, "content": _parts_of(content, cache_marker) if images else _text_of(content, cache_marker)}
         if _cache_marked(m):   # a message's own mark: after its content
-            if isinstance(out["content"], str):
-                out["content"] = _with_mark(out["content"], cache_marker)
-            elif isinstance(out["content"], list):
-                out["content"] = out["content"] + [{"type": "text", "text": cache_marker}]
+            out["content"] = _mark_content(out["content"], cache_marker)
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
         if m.get("reasoning_content"):
@@ -760,21 +980,32 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
     cache_marker = _request_cache_marker(req)
     messages = []
+    marked_tool_ends = []
     system = req.get("system")
     if system:
         messages.append({"role": "system",
                          "content": pin_billing_stamp(_text_of(_check_parts(system, "system", TEXT_PARTS), cache_marker))})
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
+        role = m["role"]
         content = _check_parts(m.get("content"), f"messages[{i}].content", ANTHROPIC_BLOCKS)
         if isinstance(content, str):
-            messages.append({"role": m["role"], "content": content})
+            out_content = _mark_content(content, cache_marker) if _cache_marked(m) else content
+            messages.append({"role": role, "content": out_content})
             continue
-        if m.get("role") == "user" and _has_image(content) and not any(
+        if content is not None and not isinstance(content, list):
+            raise ValueError(f"messages[{i}].content must be a string or a list of content blocks")
+        if role == "user" and _has_image(content) and not any(
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-            messages.append({"role": "user", "content": _parts_of(content, cache_marker)})
+            out_content = _parts_of(content, cache_marker)
+            if _cache_marked(m):
+                out_content = _mark_content(out_content, cache_marker)
+            messages.append({"role": "user", "content": out_content})
             continue
+        start_len = len(messages)
         text, reasoning, calls, parts = [], [], [], []
         for j, block in enumerate(content or []):
+            if not isinstance(block, dict):
+                continue
             kind = block.get("type")
             if kind == "text":
                 text.append(_with_mark(block.get("text", ""), cache_marker) if _cache_marked(block) else block.get("text", ""))
@@ -784,20 +1015,32 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}})
+                calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))},
+                              "_call_id": block.get("id")})
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
-                messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS), cache_marker)})
+                tool_content = _parts_of(_check_parts(
+                    block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS), cache_marker)
+                if _cache_marked(block):
+                    tool_content = _mark_content(tool_content, cache_marker)
+                messages.append({"role": "tool", "content": tool_content, "_call_id": block.get("tool_use_id")})
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
-            out = {"role": m["role"], "content": _parts_of(parts, cache_marker) if _has_image(parts) else "".join(text)}
+            out_content = _parts_of(parts, cache_marker) if _has_image(parts) else "".join(text)
+            if _cache_marked(m):
+                out_content = _mark_content(out_content, cache_marker)
+            out = {"role": role, "content": out_content}
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
             if calls:
                 out["tool_calls"] = calls
             messages.append(out)
+        elif _cache_marked(m) and len(messages) > start_len:
+            marked_tool_ends.append(len(messages) - 1)
+    _order_chat_tool_results(messages)
+    for idx in marked_tool_ends:
+        messages[idx]["content"] = _mark_content(messages[idx]["content"], cache_marker)
     tools = [{"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}
              for t in _tool_list(req.get("tools"), None)] or None
     kwargs = {}
@@ -945,8 +1188,8 @@ def call_end(text: str, final: bool = False) -> int:
 def tool_choice_of(tool_choice) -> tuple[str, str | None]:
     """A client's `tool_choice` in either API's shape -> ("auto" | "none" | "required" | "named", name).  OpenAI:
     "auto" / "none" / "required", {"type": "function", "function": {"name": N}} or the flat {"type": "function",
-    "name": N}; Anthropic: {"type": "auto" | "any" | "none"} and {"type": "tool", "name": N}.  A value it does not
-    know is ("unknown", None)."""
+    "name": N} (and Responses' optional "namespace" and {"type": "custom", "name": N}); Anthropic:
+    {"type": "auto" | "any" | "none"} and {"type": "tool", "name": N}.  A value it does not know is ("unknown", None)."""
     if tool_choice is None:
         return "auto", None
     if isinstance(tool_choice, str):
@@ -957,10 +1200,13 @@ def tool_choice_of(tool_choice) -> tuple[str, str | None]:
             return kind, None
         if kind in ("any", "required"):
             return "required", None
-        if kind in ("function", "tool"):
+        if kind in ("function", "tool", "custom"):
             fn = tool_choice.get("function")
             name = (fn.get("name") if isinstance(fn, dict) else None) or tool_choice.get("name")
+            ns = (fn.get("namespace") if isinstance(fn, dict) else None) or tool_choice.get("namespace")
             if isinstance(name, str) and name:
+                if isinstance(ns, str) and ns:
+                    name = f"{ns}.{name}"
                 return "named", name
     return "unknown", None
 

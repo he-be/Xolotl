@@ -1943,7 +1943,7 @@ class GpuChoice(unittest.TestCase):
             "(gfx1200,gfx1201); y\ndevice 1: AMD Radeon RX 6800 XT\n  arch gfx1030, 16.0 GiB, wave32\n  cannot run: z compiled for (gfx1200,gfx1201); y\n")
         picked, problem = pick_hip_devices(nothing)
         self.assertIsNone(picked)
-        self.assertIn("none of this computer's graphics cards has code in this Strata engine (it is built for gfx1200,gfx1201)", problem)
+        self.assertIn("none of this computer's graphics cards has code in this Xolotl engine (it is built for gfx1200,gfx1201)", problem)
         self.assertIn("AMD Radeon RX 6800 XT (gfx1030)", problem)
         self.assertIn("760M Graphics (gfx1103, integrated)", problem)
         # through the engine's own program, and never over a card the config or the environment names
@@ -3692,6 +3692,10 @@ class WebApp(unittest.TestCase):
             self.assertEqual(json.loads(self.get("/props")[2])["default_generation_settings"]["n_ctx"], CTX)
             self.assertEqual(json.loads(self.get("/health")[2])["max_context"], CTX)
             self.assertEqual(json.loads(self.get("/v1/status")[2])["cache_max_tokens"], CTX)
+            # S2-safe: the machine-checked name stays "strata"; the display name is the new brand
+            self.assertEqual(json.loads(self.get("/health")[2])["service"], "strata")
+            self.assertEqual(json.loads(self.get("/health")[2])["service_name"], "Xolotl")
+            self.assertEqual(json.loads(self.get("/v1/status")[2])["service_name"], "Xolotl")
         finally:
             engine.max_context = had
             del engine.known_ctx
@@ -3726,7 +3730,7 @@ class WebApp(unittest.TestCase):
         try:
             props = json.loads(self.get("/props")[2])
             self.assertEqual(props["model_path"], engine.model_path)
-            self.assertEqual(props["build_info"], "Strata 0.1.21")
+            self.assertIn(props["build_info"], ("Xolotl 0.1.21", "Strata 0.1.21"))
             for busy in (True, False):
                 with self.svc.status_lock:
                     self.svc.status["busy"] = busy

@@ -3192,7 +3192,9 @@ bool q2_0_warp_rows_on() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with STRATA_SM75_PERF=1
+        // Turing (with STRATA_SM75_PERF=1), and Ampere sm_86: RTX 3060, Ternary Bonsai 2.5 27B Q2_0 + MTP 3, decode
+        // 37.4 -> 59.0 tok/s (30 Nov 2026), xolotl-dense --check all bit-identical. sm_89 pending its own measurement.
+        on[dev] = ok && (strata::sm75_default(maj, mnr) || (maj == 8 && mnr == 6)) ? 1 : -1;
     }
     return on[dev] > 0;
 }
@@ -3240,6 +3242,163 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     } else {
         native_q2_0_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
+    launch_check();
+}
+
+// ---- PTQ1_0 (143): PrismML's / llama-tq's group-128 ternary, 1.75 bpw (Ternary Bonsai's NVIDIA packing).  Layout
+// (include/strata/kernels/cpu/ptq1_0.hpp, fork/fork_vecdot.cuh): qs[m] (m < 16) trit t = element 16t + m; qs[16+m]
+// (m < 8) trit t = 80 + 8t + m; qh[h] trit t = 120 + 2t + h; trit t of byte b = ((uint8)(b * 3^t) * 3) >> 8 in {0,1,2},
+// weight (digit - 1) * d.  Digits come out four (or two) at a time: packed bytes sit in the low byte of 16-bit lanes,
+// one 32-bit multiply by 3 steps every lane (3 * 255 < 2^16), the next digit is the lane's high byte (llama-tq's /
+// PrismML's trick).  The -1 folds into the activation sums: sum (t-1) a = sum t a - sum a, exact in int32 per q8_1
+// sub-block.  Work split: lane i of a warp takes QUARTER i of a 128-block (4 quarters a block), so a 5120-wide row is
+// 160 quarters = exactly 5 per lane (the whole-block split left 24 of 32 lanes idle on the second round).
+// Quarter q (0..3): qs[4q..4q+3] trits t -> elements 16t + 4q .. +3 (sub-block t / 2); qs[16+2q], qs[17+2q] trits t
+// -> 80 + 8t + 2q, +1 (sub-block 2 for t < 2, else 3); qh[0], qh[1] trit q -> 120 + 2q, +1 (sub-block 3).
+struct Ptq1Block {
+    uint8_t qs[24];
+    uint8_t qh[2];
+    half d;
+};
+static_assert(sizeof(Ptq1Block) == 28, "PTQ1_0 block is 28 bytes");
+
+template <int NCOLS>
+__global__ void __launch_bounds__(WARPS * WARP) ptq1_0_mmvq_kernel(const uint8_t* __restrict__ w,
+                                                                   const Q81Block* __restrict__ x,
+                                                                   float* __restrict__ y, int n_in, int n_out) {
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const int row = int(blockIdx.x) * WARPS + int(threadIdx.x) / WARP;
+    if (row >= n_out) return;
+    const int nb = n_in / 128, nq = nb * 4, x_stride = n_in / Q8K;
+    const Ptq1Block* wr = reinterpret_cast<const Ptq1Block*>(w) + std::size_t(row) * nb;
+    float acc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+    for (int i = lane; i < nq; i += WARP) {
+        const int b = i >> 2, q = i & 3;
+        const Ptq1Block* bq = wr + b;
+        const uint32_t main = reinterpret_cast<const uint32_t*>(bq->qs)[q];             // qs[4q .. 4q+3]
+        const uint32_t pair = reinterpret_cast<const uint16_t*>(bq->qs)[8 + q];         // qs[16+2q], qs[17+2q]
+        const uint32_t hpair = *reinterpret_cast<const uint16_t*>(bq->qh);              // qh[0], qh[1]
+        const float d = __half2float(bq->d);
+        // the digits, as int8 lanes ready for dp4a: m[t] = elements 16t+4q..+3; p[t] = 80+8t+2q, +1 in the bytes
+        // (2q & 2) and (2q & 2) + 1 of an int; h = 120+2q, +1 in bytes (2q & 2), +1
+        int m[5], p[5], h;
+        {
+            uint32_t lo = __byte_perm(main, 0, 0x4140), hi = __byte_perm(main, 0, 0x4342);
+#pragma unroll
+            for (int t = 0; t < 5; ++t) {
+                const uint32_t a = lo * 3u, c = hi * 3u;
+                lo = a & 0x00FF00FFu; hi = c & 0x00FF00FFu;
+                m[t] = int(__byte_perm(a, c, 0x7531));
+            }
+        }
+        const uint32_t sel = (q & 1) ? 0x3144u : 0x4431u;   // the pair's two digits into bytes 0,1 or 2,3 (rest 0)
+        {
+            uint32_t v = __byte_perm(pair, 0, 0x4140);   // [b0, 0, b1, 0]
+#pragma unroll
+            for (int t = 0; t < 5; ++t) {
+                const uint32_t a = v * 3u;
+                v = a & 0x00FF00FFu;
+                p[t] = int(__byte_perm(a, 0, sel));
+            }
+        }
+        {
+            const uint32_t pw[4] = {1u, 3u, 9u, 27u};
+            const uint32_t a = ((__byte_perm(hpair, 0, 0x4140) * pw[q]) & 0x00FF00FFu) * 3u;
+            h = int(__byte_perm(a, 0, sel));
+        }
+        const int msk = (q & 1) ? 0x01010000 : 0x00000101;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xb = x + std::size_t(j) * x_stride + b * 4;
+            int si[4] = {0, 0, 0, 0}, su[4] = {0, 0, 0, 0};
+#pragma unroll
+            for (int t = 0; t < 5; ++t) {   // element 16t + 4q: sub-block t >> 1, int ((16t + 4q) & 31) / 4
+                const int u = reinterpret_cast<const int*>(xb[t >> 1].qs)[((16 * t) & 31) / 4 + q];
+                si[t >> 1] = STRATA_DP4A(m[t], u, si[t >> 1]);
+                su[t >> 1] = STRATA_DP4A(0x01010101, u, su[t >> 1]);
+            }
+#pragma unroll
+            for (int t = 0; t < 5; ++t) {   // element 80 + 8t + 2q: sub-block 2 + (t >= 2), int ((80 + 8t) & 31) / 4 + q / 2
+                const int k = t < 2 ? 2 : 3;
+                const int u = reinterpret_cast<const int*>(xb[k].qs)[((80 + 8 * t) & 31) / 4 + (q >> 1)];
+                si[k] = STRATA_DP4A(p[t], u, si[k]);
+                su[k] = STRATA_DP4A(msk, u, su[k]);
+            }
+            {   // element 120 + 2q: sub-block 3, int 6 + q / 2
+                const int u = reinterpret_cast<const int*>(xb[3].qs)[6 + (q >> 1)];
+                si[3] = STRATA_DP4A(h, u, si[3]);
+                su[3] = STRATA_DP4A(msk, u, su[3]);
+            }
+            float s = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) s += __low2float(xb[k].ds) * float(si[k] - su[k]);
+            acc[j] += d * s;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        const float sum = warp_sum(acc[j]);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = sum;
+    }
+}
+
+void native_ptq1_0_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, 128);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const unsigned blocks = unsigned((n_out + WARPS - 1) / WARPS);
+    switch (ncols) {
+        case 1: ptq1_0_mmvq_kernel<1><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 2: ptq1_0_mmvq_kernel<2><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 3: ptq1_0_mmvq_kernel<3><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 4: ptq1_0_mmvq_kernel<4><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 5: ptq1_0_mmvq_kernel<5><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 6: ptq1_0_mmvq_kernel<6><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 7: ptq1_0_mmvq_kernel<7><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 8: ptq1_0_mmvq_kernel<8><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        default: throw std::invalid_argument("PTQ1_0 MMVQ takes 1..8 columns");
+    }
+    launch_check();
+}
+
+// PTQ1_0 -> Q2_0, lossless (the dense prompt path's MMQ reads Q2_0): a 128-block becomes two 64-blocks with the same
+// fp16 d; trit digit {0,1,2} = Q2_0 code (value code - 1); element j of a Q2_0 block is byte j / 4, bits 2 (j % 4).
+// One thread per output byte (4 elements).
+__global__ void ptq1_0_to_q2_0_kernel(const Ptq1Block* __restrict__ src, Q20Block* __restrict__ dst, std::size_t n_blk) {
+    const std::size_t g = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;   // output byte: block g / 32, byte g % 32
+    if (g >= n_blk * 32) return;
+    const Ptq1Block* b = src + g / 32;
+    const int e0 = int(g % 32) * 4;
+    uint8_t out = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = e0 + i;
+        uint8_t v; int t;
+        if (e < 80) { v = b->qs[e & 15]; t = e >> 4; }
+        else if (e < 120) { v = b->qs[16 + ((e - 80) & 7)]; t = (e - 80) >> 3; }
+        else { v = b->qh[(e - 120) & 1]; t = (e - 120) >> 1; }
+        const int p3 = t == 0 ? 1 : t == 1 ? 3 : t == 2 ? 9 : t == 3 ? 27 : 81;
+        const int digit = (int(uint8_t(v * p3)) * 3) >> 8;
+        out |= uint8_t(digit << (2 * i));
+    }
+    Q20Block* o = dst + (g / 32) * 2 + (e0 >= 64);
+    o->qs[(e0 & 63) / 4] = out;
+    if ((e0 & 63) == 0) o->d = b->d;
+}
+
+void native_ptq1_0_to_q2_0(const void* src, void* dst, std::size_t n_values, void* stream) {
+    if (n_values % 128) throw std::invalid_argument("PTQ1_0 -> Q2_0: n a multiple of 128");
+    const std::size_t nb = n_values / 128, threads = nb * 32;
+    ptq1_0_to_q2_0_kernel<<<unsigned((threads + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Ptq1Block*>(src), static_cast<Q20Block*>(dst), nb);
     launch_check();
 }
 
@@ -3500,7 +3659,7 @@ bool native_mmvq_supported(int ggml_type) noexcept {
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 10 ||
            ggml_type == 11 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
-           ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
+           ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 143;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
@@ -3518,6 +3677,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 14: block_elems = 256; block_bytes = 210; break;
     case 23: block_elems = 256; block_bytes = 136; break;
     case 42: block_elems = 64; block_bytes = 18; break;
+    case 143: block_elems = 128; block_bytes = 28; break;   // PTQ1_0
     case 16: case 17: case 18: case 21: case 22: case 29:
         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
@@ -3559,6 +3719,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 14: native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 143: native_ptq1_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 16: case 17: case 18: case 21: case 22: case 29:
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
@@ -4052,3 +4213,619 @@ void native_mmvq_il_pf(int) {}
 #endif  // !__HIPCC__
 
 } // namespace strata::kernels
+
+// ==== Imported from Project Maya (MIT, Peasant Smith / mw00 and contributors) for Xolotl-hy4, 30 Nov 2026: routed-expert
+// MMVQ with device-picked experts (ids / ids_loop) and the grouped few-token kernels (grouped / _repeated / _mp).
+
+// ---------------------------------------------------------------------------------------------------------------
+// hy4f: routed-expert MMVQ with the experts picked on the device.  One launch covers n_ids experts of one 3-D
+// expert tensor {n_in, n_out, n_expert}: blockIdx.y = k reads expert ids[k], activation column k (or the one shared
+// column) and writes output column k.  The per-row math is the ncols=1 small-K kernels' (four rows per block,
+// eight weight blocks per iteration, the same dot and the same reduction order), so every column is bitwise the
+// single-expert native_*_mmvq call on that expert's slice.
+namespace strata::kernels {
+namespace {
+
+template <class Block, float (*Dot)(const Block* __restrict__, const Q81Block* __restrict__, int), int KQS_MUL>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_kq_mmvq_ids_kernel(const Block* __restrict__ w, std::size_t expert_blocks,
+                                          const int* __restrict__ ids, const Q81Block* __restrict__ x,
+                                          std::size_t x_col_blocks, float* __restrict__ y, int n_in, int n_out) {
+    constexpr int ROWS = WARPS;
+    constexpr int BLOCKS_PER_ITER = 8;
+    const int k = int(blockIdx.y);
+    const int id = ids[k];
+    if (id < 0) {   // not this shard's expert (expert parallel): its column is zero
+        const int r = WARPS * int(blockIdx.x);
+        if (threadIdx.y == 0 && int(threadIdx.x) < WARPS && r + int(threadIdx.x) < n_out)
+            y[std::size_t(k) * n_out + r + threadIdx.x] = 0.0f;
+        return;
+    }
+    const Block* __restrict__ wk = w + std::size_t(id) * expert_blocks;
+    const Q81Block* __restrict__ xk = x + std::size_t(k) * x_col_blocks;
+    float* __restrict__ yk = y + std::size_t(k) * n_out;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int blocks_per_row = n_in / QK;
+    float tmp[ROWS] = {};
+    for (int kbx = tid / 16; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
+        const int kby = kbx * (QK / Q8K);
+        const int kqs = KQS_MUL * (tid % 16);
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                tmp[i] += Dot(wk + block, xk + kby, kqs);
+            }
+        }
+    }
+    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+        for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+        tmp[i] = warp_sum(tmp[i]);
+        if (threadIdx.x == i && row0 + i < n_out) yk[row0 + i] = tmp[i];
+    }
+}
+
+template <class Block, float (*Dot)(const Block* __restrict__, const Q81Block* __restrict__, int), int KQS_MUL>
+void launch_ids(const void* weights, std::size_t expert_bytes, const int* ids, int n_ids, const void* x_q8_1,
+                bool x_shared, float* y, int n_in, int n_out, void* stream) {
+    if (n_in <= 0 || n_in % QK != 0 || n_in / QK >= 8) throw std::invalid_argument("native MMVQ ids: n_in");
+    if (n_out <= 0 || n_ids <= 0 || n_ids > 65535) throw std::invalid_argument("native MMVQ ids: n_out / n_ids");
+    if (expert_bytes % sizeof(Block) != 0) throw std::invalid_argument("native MMVQ ids: expert_bytes");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const dim3 threads(WARP, WARPS);
+    const dim3 blocks(unsigned((n_out + WARPS - 1) / WARPS), unsigned(n_ids));
+    native_kq_mmvq_ids_kernel<Block, Dot, KQS_MUL><<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Block*>(weights), expert_bytes / sizeof(Block), ids, static_cast<const Q81Block*>(x_q8_1),
+        x_shared ? 0 : std::size_t(n_in / Q8K), y, n_in, n_out);
+    launch_check();
+}
+
+}  // namespace
+
+void native_q3_k_mmvq_ids(const void* weights, std::size_t expert_bytes, const int* ids, int n_ids,
+                          const void* x_q8_1, bool x_shared, float* y, int n_in, int n_out, void* stream) {
+    launch_ids<Q3KBlock, q3_q8_dot, 1>(weights, expert_bytes, ids, n_ids, x_q8_1, x_shared, y, n_in, n_out, stream);
+}
+void native_q4_k_mmvq_ids(const void* weights, std::size_t expert_bytes, const int* ids, int n_ids,
+                          const void* x_q8_1, bool x_shared, float* y, int n_in, int n_out, void* stream) {
+    launch_ids<Q4KBlock, q4_q8_dot, VDR>(weights, expert_bytes, ids, n_ids, x_q8_1, x_shared, y, n_in, n_out, stream);
+}
+
+}  // namespace strata::kernels
+
+// ---------------------------------------------------------------------------------------------------------------
+// hy4f: the routed-expert MMVQ with the slot loop inside the block: one block per ROWS output rows walks all n_ids
+// slots and skips the other shards' experts (id < 0) without a launch.  The per-slot math is native_kq_mmvq_ids_kernel's
+// (bitwise the same rows); the grid is n_out / ROWS blocks instead of n_out / ROWS x n_ids (that launch was mostly
+// blocks that exited at once: with 4 shards 3 slots in 4 are another shard's).  Other shards' columns are NOT written.
+namespace strata::kernels {
+namespace {
+
+template <class Block, float (*Dot)(const Block* __restrict__, const Q81Block* __restrict__, int), int KQS_MUL>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_kq_mmvq_ids_loop_kernel(const Block* __restrict__ w, std::size_t expert_blocks,
+                                               const int* __restrict__ ids, int n_ids, const Q81Block* __restrict__ x,
+                                               std::size_t x_col_blocks, float* __restrict__ y, int n_in, int n_out) {
+    constexpr int ROWS = WARPS;
+    constexpr int BLOCKS_PER_ITER = 8;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int blocks_per_row = n_in / QK;
+    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    for (int k = 0; k < n_ids; ++k) {
+        const int id = ids[k];
+        if (id < 0) continue;
+        const Block* __restrict__ wk = w + std::size_t(id) * expert_blocks;
+        const Q81Block* __restrict__ xk = x + std::size_t(k) * x_col_blocks;
+        float tmp[ROWS] = {};
+        for (int kbx = tid / 16; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
+            const int kby = kbx * (QK / Q8K);
+            const int kqs = KQS_MUL * (tid % 16);
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    tmp[i] += Dot(wk + block, xk + kby, kqs);
+                }
+            }
+        }
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
+        }
+        __syncthreads();
+        if (threadIdx.y == 0) {
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+                for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+                tmp[i] = warp_sum(tmp[i]);
+                if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(k) * n_out + row0 + i] = tmp[i];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <class Block, float (*Dot)(const Block* __restrict__, const Q81Block* __restrict__, int), int KQS_MUL>
+void launch_ids_loop(const void* weights, std::size_t expert_bytes, const int* ids, int n_ids, const void* x_q8_1,
+                     bool x_shared, float* y, int n_in, int n_out, void* stream) {
+    if (n_in <= 0 || n_in % QK != 0 || n_in / QK >= 8) throw std::invalid_argument("native MMVQ ids: n_in");
+    if (n_out <= 0 || n_ids <= 0) throw std::invalid_argument("native MMVQ ids: n_out / n_ids");
+    if (expert_bytes % sizeof(Block) != 0) throw std::invalid_argument("native MMVQ ids: expert_bytes");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const dim3 threads(WARP, WARPS);
+    const dim3 blocks(unsigned((n_out + WARPS - 1) / WARPS), 1u);
+    native_kq_mmvq_ids_loop_kernel<Block, Dot, KQS_MUL><<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Block*>(weights), expert_bytes / sizeof(Block), ids, n_ids, static_cast<const Q81Block*>(x_q8_1),
+        x_shared ? 0 : std::size_t(n_in / Q8K), y, n_in, n_out);
+    launch_check();
+}
+
+}  // namespace
+
+void native_q3_k_mmvq_ids_loop(const void* weights, std::size_t expert_bytes, const int* ids, int n_ids,
+                               const void* x_q8_1, bool x_shared, float* y, int n_in, int n_out, void* stream) {
+    launch_ids_loop<Q3KBlock, q3_q8_dot, 1>(weights, expert_bytes, ids, n_ids, x_q8_1, x_shared, y, n_in, n_out, stream);
+}
+void native_q4_k_mmvq_ids_loop(const void* weights, std::size_t expert_bytes, const int* ids, int n_ids,
+                               const void* x_q8_1, bool x_shared, float* y, int n_in, int n_out, void* stream) {
+    launch_ids_loop<Q4KBlock, q4_q8_dot, VDR>(weights, expert_bytes, ids, n_ids, x_q8_1, x_shared, y, n_in, n_out, stream);
+}
+
+}  // namespace strata::kernels
+
+// ---------------------------------------------------------------------------------------------------------------
+// hy4f: routed experts for a few tokens with the weights read once per (row, expert): groups = the distinct local
+// experts of a step with the slots that picked each (at most one slot per token).  A warp takes work items
+// (row, group) from a balanced grid-stride list (persistent warps, no blocks that exit at once); two 16-lane halves
+// walk the row's 256-value blocks, each block's dot reused for every slot of the group.  Same dot as the ncols=1 path.
+namespace strata::kernels {
+namespace {
+
+// Hy4's latent width is 1536: the two halves of the warp always process
+// exactly three 256-value blocks each. Compile the singleton and shared
+// cases separately so weight decoding and activation address arithmetic
+// are invariant across the unrolled inner loop.
+template<class F, int Slots>
+__device__ __forceinline__ void grouped_row1536(const typename F::Block* w, const Q81Block* x,
+                                                const int* slots, float* y, int row, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int kqs = F::kqs(lane & 15);
+    int slot[Slots];
+    float acc[Slots] = {};
+#pragma unroll
+    for (int j = 0; j < Slots; ++j) slot[j] = slots[j];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int kb = lane / 16 + i * 2;
+        const auto v = F::load(w + kb, kqs);
+#pragma unroll
+        for (int j = 0; j < Slots; ++j) acc[j] += F::apply(v, x + slot[j] * 48 + kb * 8, kqs);
+    }
+#pragma unroll
+    for (int j = 0; j < Slots; ++j) {
+        const float v = warp_sum(acc[j]);
+        if (lane == 0) y[slot[j] * rows + row] = v;
+    }
+}
+
+template<class F, int Rows>
+__global__ void __launch_bounds__(128) native_hy4_grouped1536(
+    const typename F::Block* __restrict__ w, size_t expert_blocks, const int* __restrict__ ng,
+    const int* __restrict__ gexp, const int* __restrict__ goff, const int* __restrict__ gslot,
+    const Q81Block* __restrict__ x, float* __restrict__ y) {
+    const int items = *ng * Rows;
+    for (int it = blockIdx.x * 4 + (threadIdx.x >> 5); it < items; it += gridDim.x * 4) {
+        const int g = it / Rows, row = it % Rows;
+        const auto* wr = w + size_t(gexp[g]) * expert_blocks + row * 6;
+        const int off = goff[g], ns = goff[g + 1] - off;
+        switch (ns) {
+            case 1: grouped_row1536<F, 1>(wr, x, gslot + off, y, row, Rows); break;
+            case 2: grouped_row1536<F, 2>(wr, x, gslot + off, y, row, Rows); break;
+            case 3: grouped_row1536<F, 3>(wr, x, gslot + off, y, row, Rows); break;
+            case 4: grouped_row1536<F, 4>(wr, x, gslot + off, y, row, Rows); break;
+        }
+    }
+}
+// Keep the same expert's activation blocks in registers across neighboring
+// output rows. Each warp loads 12 DP4A operands and scales per slot once.
+template<int Slots, int Rows, int Reuse>
+__device__ __forceinline__ void q3_rows_cache(const Q3KBlock* weights, const Q81Block* x, const int* slots,
+                                             int start_row, float* y) {
+    const int lane = threadIdx.x & 31, iq = lane & 15;
+    const int qoff = 4 * (iq / 8), soff = (iq / 8) * 8 + (iq % 8) / 4;
+    int id[Slots], u[Slots][3][4]; float ds[Slots][3][4];
+#pragma unroll
+    for (int t = 0; t < Slots; ++t) {
+        id[t] = slots[t];
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const Q81Block* a = x + id[t] * 48 + ((lane >> 4) + 2 * k) * 8 + qoff;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                u[t][k][j] = reinterpret_cast<const int*>(a[j].qs)[iq % 8];
+                ds[t][k][j] = __low2float(a[j].ds);
+            }
+        }
+    }
+#pragma unroll 1
+    for (int row = start_row; row < start_row + 4 * Reuse; row += 4) {
+        float acc[Slots] = {};
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const auto& w = weights[row * 6 + (lane >> 4) + 2 * k];
+            const unsigned l = load_int_b2(w.qs, iq), h = ~unsigned(load_int_b2(w.hmask, iq % 8)) >> qoff;
+            float sub[Slots] = {};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int si = soff + 2 * j;
+                const int lo = (w.scales[si % 8] >> ((si / 8) * 4)) & 15;
+                const int hi = ((w.scales[8 + si % 4] >> ((si / 4) * 2)) & 3) * 16;
+                const unsigned val = (l >> (2 * j)) & 0x03030303u;
+                const unsigned sign = ((h >> j) << 2) & 0x04040404u;
+                const int vi = int(val | (sign * 63u)); // each byte's high six bits equal the sign
+#pragma unroll
+                for (int t = 0; t < Slots; ++t)
+                    sub[t] += ds[t][k][j] * float(__dp4a(vi, u[t][k][j], 0) * ((lo | hi) - 32));
+            }
+#pragma unroll
+            for (int t = 0; t < Slots; ++t) acc[t] += __half2float(w.d) * sub[t];
+        }
+#pragma unroll
+        for (int t = 0; t < Slots; ++t) {
+            const float v = warp_sum(acc[t]);
+            if (!lane) y[id[t] * Rows + row] = v;
+        }
+    }
+}
+// x's 8-element sums provide Q4_K's minimum correction. The four
+// dot-of-ones instructions and four x loads are shared by Reuse rows.
+template<int Slots, int Rows, int Reuse>
+__device__ __forceinline__ void q4_rows_cache(const Q4KBlock* weights, const Q81Block* x, const int* slots,
+                                             int start_row, float* y) {
+    const int lane = threadIdx.x & 31, iq = lane & 15;
+    const int qoff = 2 * (iq / 4), qi = iq % 4;
+    int id[Slots], u[Slots][3][4], usum[Slots][3][2]; float ds[Slots][3][2];
+#pragma unroll
+    for (int t = 0; t < Slots; ++t) {
+        id[t] = slots[t];
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const Q81Block* a = x + id[t] * 48 + ((lane >> 4) + 2 * k) * 8 + qoff;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int* q = reinterpret_cast<const int*>(a[j].qs) + qi;
+                u[t][k][2*j] = q[0]; u[t][k][2*j + 1] = q[4];
+                usum[t][k][j] = __dp4a(0x01010101,q[4],__dp4a(0x01010101,q[0],0));
+                ds[t][k][j] = __low2float(a[j].ds);
+            }
+        }
+    }
+#pragma unroll 1
+    for (int row = start_row; row < start_row + 4 * Reuse; row += 4) {
+        float acc[Slots] = {};
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const auto wt = Q4KTraits::load(weights + row * 6 + (lane >> 4) + 2*k, iq * 2);
+            const auto* sc = reinterpret_cast<const uint8_t*>(wt.aux);
+            const auto dm = __half22float2(wt.dm);
+            float sub[Slots] = {}, mins[Slots] = {};
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int v0 = (wt.v[0] >> (4*j)) & 0x0f0f0f0f, v1 = (wt.v[1] >> (4*j)) & 0x0f0f0f0f;
+#pragma unroll
+                for (int t = 0; t < Slots; ++t) {
+                    int dp = __dp4a(v1,u[t][k][2*j+1], __dp4a(v0,u[t][k][2*j],0));
+                    sub[t] += ds[t][k][j] * float(dp * sc[j]);
+                    mins[t] += ds[t][k][j] * float(usum[t][k][j] * sc[2+j]);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < Slots; ++t) acc[t] += dm.x * sub[t] - dm.y * mins[t];
+        }
+#pragma unroll
+        for (int t = 0; t < Slots; ++t) {
+            const float v = warp_sum(acc[t]);
+            if (!lane) y[id[t] * Rows + row] = v;
+        }
+    }
+}
+template<int Rows, int Reuse>
+__global__ void __launch_bounds__(128) hy4_q3_cache(const Q3KBlock* w, size_t eb, const int* ng, const int* gexp,
+                                                    const int* goff, const int* gslot, const Q81Block* x, float* y) {
+    const int tiles = Rows / (4 * Reuse), total = *ng * tiles;
+    for (int tile = blockIdx.x; tile < total; tile += gridDim.x) {
+        const int g = tile / tiles, r = (tile % tiles) * (4 * Reuse) + (threadIdx.x >> 5);
+        const Q3KBlock* wg = w + size_t(gexp[g]) * eb;
+        const int off = goff[g], ns = goff[g + 1] - off;
+        const int* slots = gslot + off;
+        if (ns == 1) q3_rows_cache<1, Rows, Reuse>(wg, x, slots, r, y);
+        else if (ns == 2) q3_rows_cache<2, Rows, Reuse>(wg, x, slots, r, y);
+        else {
+            for (int i = r; i < r + 4 * Reuse; i += 4)
+                if (ns == 3) grouped_row1536<Q3KTraits, 3>(wg + i * 6, x, slots, y, i, Rows);
+                else grouped_row1536<Q3KTraits, 4>(wg + i * 6, x, slots, y, i, Rows);
+        }
+    }
+}
+template<int Rows, int Reuse>
+__global__ void __launch_bounds__(128) hy4_q4_cache(const Q4KBlock* w, size_t eb, const int* ng, const int* gexp,
+                                                    const int* goff, const int* gslot, const Q81Block* x, float* y) {
+    const int tiles = Rows / (4 * Reuse), total = *ng * tiles;
+    for (int tile = blockIdx.x; tile < total; tile += gridDim.x) {
+        const int g = tile / tiles, r = (tile % tiles) * (4 * Reuse) + (threadIdx.x >> 5);
+        const Q4KBlock* wg = w + size_t(gexp[g]) * eb;
+        const int off = goff[g], ns = goff[g + 1] - off;
+        const int* slots = gslot + off;
+        if (ns == 1) q4_rows_cache<1, Rows, Reuse>(wg, x, slots, r, y);
+        else if (ns == 2) q4_rows_cache<2, Rows, Reuse>(wg, x, slots, r, y);
+        else {
+            for (int i = r; i < r + 4 * Reuse; i += 4)
+                if (ns == 3) grouped_row1536<Q4KTraits, 3>(wg + i * 6, x, slots, y, i, Rows);
+                else grouped_row1536<Q4KTraits, 4>(wg + i * 6, x, slots, y, i, Rows);
+        }
+    }
+}
+// Each half warp owns one original 144-byte Q4_K block. Repeated slots
+// share its weights, and two neighboring output rows share the Q8 operands.
+template<int Slots, int Rows>
+__device__ __forceinline__ void q4_repeated_pair(const Q4KBlock* expert, const Q81Block* x,
+                                                const int* slots, float* y, int row) {
+    const int lane=threadIdx.x&31;
+    const int group=(lane&15)/4, part=lane&3;
+    int id[Slots];
+    float accum[2][Slots]{};
+#pragma unroll
+    for (int s=0;s<Slots;++s) id[s]=slots[s];
+#pragma unroll
+    for (int k=0;k<3;++k) {
+        const int block=2*k+(lane>>4);
+        int low[Slots][2], high[Slots][2], sums[Slots][2];
+        float scales[Slots][2];
+#pragma unroll
+        for (int s=0;s<Slots;++s) {
+            const auto* act=x+48*id[s]+8*block+2*group;
+#pragma unroll
+            for (int i=0;i<2;++i) {
+                const auto* qs=reinterpret_cast<const int*>(act[i].qs);
+                low[s][i]=qs[part];
+                high[s][i]=qs[part+4];
+                sums[s][i]=__dp4a(0x01010101,high[s][i],__dp4a(0x01010101,low[s][i],0));
+                scales[s][i]=__low2float(act[i].ds);
+            }
+        }
+#pragma unroll
+        for (int r=0;r<2;++r) {
+            const auto& w=expert[(row+4*r)*6+block];
+            uint4 h;
+            asm("ld.global.v4.u32 {%0,%1,%2,%3},[%4];"
+                : "=r"(h.x),"=r"(h.y),"=r"(h.z),"=r"(h.w) : "l"(&w));
+            const int shift=16*(group&1);
+            const unsigned s0=h.y>>shift,m0=h.z>>shift,top=h.w>>shift;
+            const unsigned sc=group<2 ? s0&0x3f3f : (top&0x0f0f)|((s0&0xc0c0)>>2);
+            const unsigned mn=group<2 ? m0&0x3f3f : ((top>>4)&0x0f0f)|((m0&0xc0c0)>>2);
+            const float dw=__half2float(__ushort_as_half(h.x));
+            const float dm=__half2float(__ushort_as_half(h.x>>16));
+            const auto* qs=reinterpret_cast<const int*>(w.qs)+8*group+part;
+            const int a=qs[0], b=qs[4];
+#pragma unroll
+            for (int s=0;s<Slots;++s) {
+                float d=0.f,m=0.f;
+#pragma unroll
+                for (int i=0;i<2;++i) {
+                    const int v0=(a>>(4*i))&0x0f0f0f0f, v1=(b>>(4*i))&0x0f0f0f0f;
+                    const int dot=__dp4a(v1,high[s][i],__dp4a(v0,low[s][i],0));
+                    d+=scales[s][i]*float(dot*int((sc>>(8*i))&255));
+                    m+=scales[s][i]*float(sums[s][i]*int((mn>>(8*i))&255));
+                }
+                accum[r][s]+=dw*d-dm*m;
+            }
+        }
+    }
+#pragma unroll
+    for (int r=0;r<2;++r) {
+#pragma unroll
+        for (int s=0;s<Slots;++s) {
+            const float v=warp_sum(accum[r][s]);
+            if (!lane) y[id[s]*Rows+row+4*r]=v;
+        }
+    }
+}
+
+template<int Rows>
+__global__ __launch_bounds__(128) void hy4_q4_repeated(const Q4KBlock* w,size_t eb,const int* ng,
+        const int* gexp,const int* goff,const int* gslot,const Q81Block* x,float* y) {
+    const int tiles=Rows/4, limit=(*ng)*tiles;
+    for (int tile=blockIdx.x;tile<limit;tile+=gridDim.x) {
+        const int g=tile/tiles, local=tile%tiles;
+        const int row=4*local+(threadIdx.x>>5);
+        const auto* expert=w+size_t(gexp[g])*eb;
+        const int first=goff[g], count=goff[g+1]-first;
+        const int* slots=gslot+first;
+        if (count==1) {
+            grouped_row1536<Q4KTraits,1>(expert+6*row,x,slots,y,row,Rows);
+        } else if (!(local&1)) {
+            if (count==2) q4_repeated_pair<2,Rows>(expert,x,slots,y,row);
+            else if (count==3) q4_repeated_pair<3,Rows>(expert,x,slots,y,row);
+            else if (count==4) q4_repeated_pair<4,Rows>(expert,x,slots,y,row);
+        }
+    }
+}
+template<class F> bool try_grouped1536(const void* weights, size_t expert_bytes, const int* ng, const int* gexp,
+                                       const int* goff, const int* gslot, const void* x, float* y,
+                                       int n_in, int n_out, int blocks, void* stream) {
+    if (std::getenv("HY4F_GROUP_REFERENCE") || n_in != 1536 || (n_out != 1536 && n_out != 3072)) return false;
+    if (expert_bytes % sizeof(typename F::Block) != 0) throw std::invalid_argument("native MMVQ grouped: expert_bytes");
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const size_t eb = expert_bytes / sizeof(typename F::Block);
+    const auto* q = static_cast<const Q81Block*>(x);
+    const auto st = static_cast<cudaStream_t>(stream);
+    if constexpr (std::is_same_v<F, Q3KTraits>) {
+        if (std::getenv("HY4F_Q3_CACHE")) {
+            if (n_out == 3072) hy4_q3_cache<3072, 4><<<blocks * 2, 128, 0, st>>>(w, eb, ng, gexp, goff, gslot, q, y);
+            else hy4_q3_cache<1536, 4><<<blocks * 2, 128, 0, st>>>(w, eb, ng, gexp, goff, gslot, q, y);
+            launch_check();
+            return true;
+        }
+    }
+    if constexpr (std::is_same_v<F, Q4KTraits>) {
+        if (std::getenv("HY4F_Q4_CACHE")) {
+            if (n_out == 3072) hy4_q4_cache<3072, 4><<<blocks * 2, 128, 0, st>>>(w, eb, ng, gexp, goff, gslot, q, y);
+            else hy4_q4_cache<1536, 4><<<blocks * 2, 128, 0, st>>>(w, eb, ng, gexp, goff, gslot, q, y);
+            launch_check();
+            return true;
+        }
+    }
+    if (n_out == 3072) native_hy4_grouped1536<F, 3072><<<blocks * 2, 128, 0, st>>>(w, eb, ng, gexp, goff, gslot, q, y);
+    else native_hy4_grouped1536<F, 1536><<<blocks * 2, 128, 0, st>>>(w, eb, ng, gexp, goff, gslot, q, y);
+    launch_check();
+    return true;
+}
+template <class Block, float (*Dot)(const Block* __restrict__, const Q81Block* __restrict__, int), int KQS_MUL>
+__global__ void __launch_bounds__(256) native_kq_mmvq_grouped_kernel(
+    const Block* __restrict__ w, std::size_t expert_blocks, const int* __restrict__ ng_p, const int* __restrict__ gexp,
+    const int* __restrict__ goff, const int* __restrict__ gslot, const Q81Block* __restrict__ x, std::size_t x_col_blocks,
+    float* __restrict__ y, int n_in, int n_out) {
+    const int ng = *ng_p, lane = threadIdx.x & 31, half = lane >> 4;
+    const int bpr = n_in / QK;
+    const long long items = (long long) ng * n_out;
+    const long long nwarps = (long long) gridDim.x * (blockDim.x >> 5);
+    for (long long it = (long long) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); it < items; it += nwarps) {
+        const int gi = (int) (it / n_out), r = (int) (it % n_out);
+        const Block* __restrict__ wr = w + std::size_t(gexp[gi]) * expert_blocks + std::size_t(r) * bpr;
+        const int s0 = goff[gi], ns = goff[gi + 1] - s0;
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        const int kqs = KQS_MUL * (lane & 15);
+        for (int kbx = half; kbx < bpr; kbx += 2) {
+            const int kby = kbx * (QK / Q8K);
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+                if (s < ns) acc[s] += Dot(wr + kbx, x + std::size_t(gslot[s0 + s]) * x_col_blocks + kby, kqs);
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (s < ns) {
+                const float v = warp_sum(acc[s]);
+                if (lane == 0) y[std::size_t(gslot[s0 + s]) * n_out + r] = v;
+            }
+        }
+    }
+}
+
+template <class Block, float (*Dot)(const Block* __restrict__, const Q81Block* __restrict__, int), int KQS_MUL>
+__global__ void __launch_bounds__(256) native_kq_mmvq_grouped_mp_kernel(
+    const Block* __restrict__ w, std::size_t expert_blocks, const int* __restrict__ ng_p, const int* __restrict__ gexp,
+    const int* __restrict__ goff, const int* __restrict__ gslot, const Q81Block* __restrict__ x, std::size_t x_col_blocks,
+    float* __restrict__ y, int n_in, int n_out) {
+    const int ng = *ng_p, lane = threadIdx.x & 31, half = lane >> 4;
+    const int bpr = n_in / QK;
+    const long long items = (long long) ng * n_out;
+    const long long nwarps = (long long) gridDim.x * (blockDim.x >> 5);
+    for (long long it = (long long) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); it < items; it += nwarps) {
+        const int gi = (int) (it / n_out), r = (int) (it % n_out);
+        const Block* __restrict__ wr = w + std::size_t(gexp[gi]) * expert_blocks + std::size_t(r) * bpr;
+        const int kqs = KQS_MUL * (lane & 15);
+        // (slots in passes of 4: a step of more than 4 tokens may give one expert more slots; the row is read again)
+        for (int s0 = goff[gi], se = goff[gi + 1]; s0 < se; s0 += 4) {
+        const int ns = min(4, se - s0);
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int kbx = half; kbx < bpr; kbx += 2) {
+            const int kby = kbx * (QK / Q8K);
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+                if (s < ns) acc[s] += Dot(wr + kbx, x + std::size_t(gslot[s0 + s]) * x_col_blocks + kby, kqs);
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (s < ns) {
+                const float v = warp_sum(acc[s]);
+                if (lane == 0) y[std::size_t(gslot[s0 + s]) * n_out + r] = v;
+            }
+        }
+        }
+    }
+}
+
+template <class Block, float (*Dot)(const Block* __restrict__, const Q81Block* __restrict__, int), int KQS_MUL>
+void launch_grouped(const void* weights, std::size_t expert_bytes, const int* ng, const int* gexp, const int* goff,
+                    const int* gslot, const void* x_q8_1, float* y, int n_in, int n_out, int blocks, void* stream) {
+    if (n_in <= 0 || n_in % QK != 0) throw std::invalid_argument("native MMVQ grouped: n_in");
+    if (expert_bytes % sizeof(Block) != 0) throw std::invalid_argument("native MMVQ grouped: expert_bytes");
+    native_kq_mmvq_grouped_kernel<Block, Dot, KQS_MUL><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Block*>(weights), expert_bytes / sizeof(Block), ng, gexp, goff, gslot,
+        static_cast<const Q81Block*>(x_q8_1), std::size_t(n_in / Q8K), y, n_in, n_out);
+    launch_check();
+}
+
+template <class Block, float (*Dot)(const Block* __restrict__, const Q81Block* __restrict__, int), int KQS_MUL>
+void launch_grouped_mp(const void* weights, std::size_t expert_bytes, const int* ng, const int* gexp, const int* goff,
+                    const int* gslot, const void* x_q8_1, float* y, int n_in, int n_out, int blocks, void* stream) {
+    if (n_in <= 0 || n_in % QK != 0) throw std::invalid_argument("native MMVQ grouped: n_in");
+    if (expert_bytes % sizeof(Block) != 0) throw std::invalid_argument("native MMVQ grouped: expert_bytes");
+    native_kq_mmvq_grouped_mp_kernel<Block, Dot, KQS_MUL><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Block*>(weights), expert_bytes / sizeof(Block), ng, gexp, goff, gslot,
+        static_cast<const Q81Block*>(x_q8_1), std::size_t(n_in / Q8K), y, n_in, n_out);
+    launch_check();
+}
+
+}  // namespace
+
+void native_q3_k_mmvq_grouped(const void* weights, std::size_t expert_bytes, const int* ng, const int* gexp,
+                              const int* goff, const int* gslot, const void* x_q8_1, float* y, int n_in, int n_out,
+                              int blocks, void* stream) {
+    if (try_grouped1536<Q3KTraits>(weights, expert_bytes, ng, gexp, goff, gslot, x_q8_1, y, n_in, n_out, blocks, stream)) return;
+    launch_grouped<Q3KBlock, q3_q8_dot, 1>(weights, expert_bytes, ng, gexp, goff, gslot, x_q8_1, y, n_in, n_out, blocks, stream);
+}
+void native_q4_k_mmvq_grouped(const void* weights, std::size_t expert_bytes, const int* ng, const int* gexp,
+                              const int* goff, const int* gslot, const void* x_q8_1, float* y, int n_in, int n_out,
+                              int blocks, void* stream) {
+    if (try_grouped1536<Q4KTraits>(weights, expert_bytes, ng, gexp, goff, gslot, x_q8_1, y, n_in, n_out, blocks, stream)) return;
+    launch_grouped<Q4KBlock, q4_q8_dot, VDR>(weights, expert_bytes, ng, gexp, goff, gslot, x_q8_1, y, n_in, n_out, blocks, stream);
+}
+
+void native_q4_k_mmvq_grouped_repeated(const void* weights, std::size_t expert_bytes, const int* ng, const int* gexp,
+                                       const int* goff, const int* gslot, const void* x_q8_1, float* y, int n_in, int n_out,
+                                       int blocks, void* stream) {
+    if (n_in!=1536 || (n_out!=1536 && n_out!=3072) || (reinterpret_cast<uintptr_t>(weights)&15u) ||
+        expert_bytes%sizeof(Q4KBlock) || std::getenv("HY4F_GROUP_REFERENCE")) {
+        native_q4_k_mmvq_grouped(weights,expert_bytes,ng,gexp,goff,gslot,x_q8_1,y,n_in,n_out,blocks,stream);
+        return;
+    }
+    const auto* w=static_cast<const Q4KBlock*>(weights);
+    const size_t eb=expert_bytes/sizeof(Q4KBlock);
+    const auto* q=static_cast<const Q81Block*>(x_q8_1);
+    const auto st=static_cast<cudaStream_t>(stream);
+    if (n_out==3072) hy4_q4_repeated<3072><<<blocks*2,128,0,st>>>(w,eb,ng,gexp,goff,gslot,q,y);
+    else hy4_q4_repeated<1536><<<blocks*2,128,0,st>>>(w,eb,ng,gexp,goff,gslot,q,y);
+    launch_check();
+}
+
+void native_q3_k_mmvq_grouped_mp(const void* weights, std::size_t expert_bytes, const int* ng, const int* gexp,
+                              const int* goff, const int* gslot, const void* x_q8_1, float* y, int n_in, int n_out,
+                              int blocks, void* stream) {
+    launch_grouped_mp<Q3KBlock, q3_q8_dot, 1>(weights, expert_bytes, ng, gexp, goff, gslot, x_q8_1, y, n_in, n_out, blocks, stream);
+}
+void native_q4_k_mmvq_grouped_mp(const void* weights, std::size_t expert_bytes, const int* ng, const int* gexp,
+                              const int* goff, const int* gslot, const void* x_q8_1, float* y, int n_in, int n_out,
+                              int blocks, void* stream) {
+    launch_grouped_mp<Q4KBlock, q4_q8_dot, VDR>(weights, expert_bytes, ng, gexp, goff, gslot, x_q8_1, y, n_in, n_out, blocks, stream);
+}
+
+}  // namespace strata::kernels

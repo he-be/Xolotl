@@ -94,25 +94,28 @@ __global__ void copy_rows_kernel(const float* __restrict__ in, float* __restrict
     out[slot_mod > 0 ? ((size_t) (c / HD) * slot_mod + slot) * HD + c % HD : (size_t) slot * cols + c] = in[i];
 }
 
-// ---- attention.  grid (8 K/V heads, kDf2MaxChunks), 128 threads.  The 32 queries (4 heads x 8 rows) of a K/V head share each key tile;
+// ---- attention.  grid (nh / 4 head groups, kDf2MaxChunks), 128 threads.  A block takes 4 query heads x 8 rows = 32 queries that share
+// one K/V head (Xolotl: nh / nkv may be 4 - Flash-Next, 32 / 8 - or 8 - Qwen4, 16 / 2 - where a K/V head serves two blocks);
 // S = Q K^T in 4 x 4 register tiles (64 threads), the online softmax per query, O += P V in 4 x 8 register tiles (128 threads).
 constexpr int AS = 132;   // smem row stride of the Q / K / V tiles (float4 aligned, conflict-free for the 4 x 4 tiles)
 constexpr int PS = 36;    // stride of the transposed probabilities P[key][query]
 __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
-                                                       const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant) {
+                                                       const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
+                                                       int nh, int nkv) {
     __shared__ __align__(16) float Qs[32 * AS];
     __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
     __shared__ __align__(16) float Ps[32 * PS];
     __shared__ float Sc[32 * 33];
     __shared__ float m_s[32], l_s[32], corr_s[32];
-    const int kvh = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
+    const int vb = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;   // vb: the group of query heads vb*4 .. vb*4+3
+    const int nvb = nh >> 2, kvh = vb / ((nh / nkv) >> 2);               // their K/V head
     const int s = *anchor_pos;
-    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    const int lo = max(max(s - (window - 1), 0), min(anchor_pos[1], s));   // Xolotl: anchor_pos[1] = the drafter's valid-row floor
     const int nctx = s - lo;
     const int nkeys = nctx + kDf2Rows;
     const int k_begin = chunk * kDf2Chunk;
-    float* const pbase = part + (((size_t) chunk * kDf2Kv + kvh) * 32) * 130;
+    float* const pbase = part + (((size_t) chunk * nvb + vb) * 32) * 130;
     if (k_begin >= nkeys) {
         for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
         return;
@@ -121,7 +124,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
         const int a = i / (HD / 4), d4 = i % (HD / 4);
         const int row = a >> 2, g = a & 3;
-        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + g) * HD + d4 * 4);
+        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * nh + vb * 4 + g) * HD + d4 * 4);
         v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
         *reinterpret_cast<float4*>(&Qs[a * AS + d4 * 4]) = v;
     }
@@ -140,7 +143,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
-            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kDf2Kv + kvh) * HD + d4 * 4);
+            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * nkv + kvh) * HD + d4 * 4);
             reg[u] = v;
         }
     };
@@ -249,22 +252,22 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
 
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
 
-__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd) {
-    const int a = blockIdx.x;                      // kvh * 32 + qi
-    const int kvh = a >> 5, qi = a & 31, d = threadIdx.x;
+__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, int nh) {
+    const int a = blockIdx.x;                      // vb * 32 + qi
+    const int vb = a >> 5, qi = a & 31, d = threadIdx.x, nvb = nh >> 2;
     float M = -INFINITY;
-    for (int c = 0; c < kDf2MaxChunks; ++c) M = fmaxf(M, part[(((size_t) c * kDf2Kv + kvh) * 32 + qi) * 130]);
+    for (int c = 0; c < kDf2MaxChunks; ++c) M = fmaxf(M, part[(((size_t) c * nvb + vb) * 32 + qi) * 130]);
     float L = 0.0f, o = 0.0f;
     for (int c = 0; c < kDf2MaxChunks; ++c) {
-        const float* p = part + (((size_t) c * kDf2Kv + kvh) * 32 + qi) * 130;
+        const float* p = part + (((size_t) c * nvb + vb) * 32 + qi) * 130;
         const float mc = p[0];
         const float w = (mc == -INFINITY) ? 0.0f : __expf(mc - M);
         L += p[1] * w;
         o = fmaf(p[2 + d], w, o);
     }
     const int row = qi >> 2, g = qi & 3;
-    // the output row `row`, head kvh * 4 + g, dims d: quant block (kvh * 4 + g) * 4 + d / 32 of the 4096-wide row
-    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row, 32 * HD, xq, xd);
+    // the output row `row`, head vb * 4 + g, dims d: quant block (vb * 4 + g) * 4 + d / 32 of the nh * 128-wide row
+    quant_block(L > 0.0f ? o / L : 0.0f, (vb * 4 + g) * (HD / 32) + (d >> 5), row, nh * HD, xq, xd);
 }
 
 // ---- Q8 GEMM for up to 8 activation columns (the drafter's matrices)
@@ -276,7 +279,10 @@ __global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __rest
 struct Df2Seg { const int8_t* q; const __half* d; float* y; int n_out; int row0; };
 struct Df2Segs { Df2Seg s[3]; int n; };
 
-template <int WARPS, bool COMPUTE, int UNR = 2>
+// Q4 (--q4 packs, df2_q4_tile): the same tiling with 4-bit weights - per step a row's 512 values are 256 bytes, the lane's 16 values (block
+// lane / 2, half lane % 2) 8 bytes: byte j holds value j (low nibble) and value j + 8 (high nibble), stored as q + 8 in 0..15.  The dot product
+// runs on the unsigned nibbles and subtracts 8 x the sum of the lane's activations (one dp4a sum per column, shared by the 8 rows).
+template <int WARPS, bool COMPUTE, int UNR = 2, bool Q4 = false>
 __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
     constexpr int R = 8;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -287,6 +293,7 @@ __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const i
     const int row0 = row_g - sg.row0;
     const int nb = n_in / 32, steps = nb / 16;
     const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane;
+    const int2* wq4 = reinterpret_cast<const int2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane;
     const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1);
     const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
     float acc[R][8];
@@ -300,7 +307,12 @@ __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const i
         float dw[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            w[r] = wq[(size_t) st * 256 + r * 32];
+            if constexpr (Q4) {
+                const int2 p = wq4[(size_t) st * 256 + r * 32];   // 2 KB a step, 256 bytes a row: int2 units 256 and 32 as for Q8's int4
+                w[r] = make_int4(p.x & 0x0F0F0F0F, p.y & 0x0F0F0F0F, (p.x >> 4) & 0x0F0F0F0F, (p.y >> 4) & 0x0F0F0F0F);
+            } else {
+                w[r] = wq[(size_t) st * 256 + r * 32];
+            }
             dw[r] = __half2float(wd[(size_t) st * 128 + r * 16]);
         }
         if (!COMPUTE) {   // bench only: the same loads, almost no arithmetic
@@ -313,12 +325,20 @@ __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const i
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
             const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
+            int xsum8 = 0;
+            if constexpr (Q4) {
+                xsum8 = STRATA_DP4A(0x01010101, x.x, 0);
+                xsum8 = STRATA_DP4A(0x01010101, x.y, xsum8);
+                xsum8 = STRATA_DP4A(0x01010101, x.z, xsum8);
+                xsum8 = STRATA_DP4A(0x01010101, x.w, xsum8) * 8;
+            }
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 int isum = STRATA_DP4A(w[r].x, x.x, 0);
                 isum = STRATA_DP4A(w[r].y, x.y, isum);
                 isum = STRATA_DP4A(w[r].z, x.z, isum);
                 isum = STRATA_DP4A(w[r].w, x.w, isum);
+                if constexpr (Q4) isum -= xsum8;
                 acc[r][c] = fmaf(dw[r] * xs[c], (float) isum, acc[r][c]);
             }
         }
@@ -512,6 +532,26 @@ __global__ void q8_tile_kernel(const uint8_t* __restrict__ blocks, int8_t* __res
     for (int i = 0; i < 32; ++i) o[i] = (int8_t) src[2 + i];
 }
 
+// GGUF Q4_0 blocks (18 bytes: fp16 d, 16 bytes, value i = (nibble - 8) * d with nibble i low of byte i (i < 16) or high of byte i - 16) of a
+// [n_out][n_in] matrix -> the tiled 4-bit plane (n_out * n_in / 2 bytes, see gemm8_kernel's Q4) and the tiled d plane; one thread per block
+__global__ void q4_tile_kernel(const uint8_t* __restrict__ blocks, uint8_t* __restrict__ qs, __half* __restrict__ dpl, int n_in, int64_t count) {
+    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= count) return;
+    const int nb = n_in / 32;
+    const int64_t row = b / nb;
+    const int blk = (int) (b % nb);
+    const int64_t g = row / 8;
+    const int r = (int) (row % 8), st = blk / 16, bi = blk % 16;
+    const uint8_t* src = blocks + b * 18;
+    const uint16_t dh = (uint16_t) src[0] | ((uint16_t) src[1] << 8);
+    dpl[(g * 8 * nb) + (int64_t) st * 128 + r * 16 + bi] = __ushort_as_half(dh);
+    uint8_t v[32];
+    for (int i = 0; i < 16; ++i) { v[i] = src[2 + i] & 15; v[i + 16] = src[2 + i] >> 4; }
+    uint8_t* o = qs + g * 8 * (n_in / 2) + (int64_t) st * 2048 + r * 256 + bi * 16;
+    for (int h = 0; h < 2; ++h)
+        for (int j = 0; j < 8; ++j) o[h * 8 + j] = (uint8_t) (v[h * 16 + j] | (v[h * 16 + 8 + j] << 4));
+}
+
 // ---- top-16
 constexpr int TK_CHUNK_MAX = 4096;
 __device__ __forceinline__ bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
@@ -590,9 +630,13 @@ __global__ void topk_merge_kernel(const float* __restrict__ cval, const int32_t*
 }
 
 // ---- the selector's walk: one block of 256 threads
+// I8 (--draft-vocab packs): the codebooks hold only the draft vocabulary's rows as int8 + a float scale per row; rowmap[token] is the row
+// (-1 outside: the anchor token's predecessor term is then 0, i.e. the candidates score on their unary term alone for that row)
+struct Df2CbI8 { const int8_t* pq; const float* ps; const int8_t* sq; const float* ss; const int32_t* rowmap; };
+template <bool I8>
 __global__ void select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
-                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
+                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob, Df2CbI8 cb) {
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
     __shared__ int prev;
@@ -600,17 +644,34 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
     if (tid == 0) prev = *anchor_tok;
     __syncthreads();
     for (int i = 0; i < rows; ++i) {
-        vp[tid] = bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
+        if constexpr (I8) {
+            const int pr = cb.rowmap[prev];
+            vp[tid] = pr < 0 ? 0.0f : (float) cb.pq[(size_t) pr * rank + tid] * cb.ps[pr] * hp[(size_t) i * rank + tid];
+        } else {
+            vp[tid] = bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
+        }
         __syncthreads();
         for (int j = w * 2; j < w * 2 + 2; ++j) {
             const int t = tok[i * kDf2TopK + j];
-            const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
-            const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
             float acc = 0.0f;
+            if constexpr (I8) {
+                const int sr = cb.rowmap[t];
+                if (sr >= 0) {
+                    const uint2 raw = *reinterpret_cast<const uint2*>(cb.sq + (size_t) sr * rank + lane * 8);
+                    const uint32_t u[2] = {raw.x, raw.y};
+                    float a8 = 0.0f;
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                acc = fmaf(__uint_as_float(u[e] << 16), vp[lane * 8 + e * 2], acc);
-                acc = fmaf(__uint_as_float(u[e] & 0xffff0000u), vp[lane * 8 + e * 2 + 1], acc);
+                    for (int e = 0; e < 8; ++e) a8 = fmaf((float) (int8_t) (u[e >> 2] >> ((e & 3) * 8)), vp[lane * 8 + e], a8);
+                    acc = a8 * cb.ss[sr];
+                }
+            } else {
+                const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
+                const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    acc = fmaf(__uint_as_float(u[e] << 16), vp[lane * 8 + e * 2], acc);
+                    acc = fmaf(__uint_as_float(u[e] & 0xffff0000u), vp[lane * 8 + e * 2 + 1], acc);
+                }
             }
             for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
             if (lane == 0) sc[j] = unary[i * kDf2TopK + j] + acc;
@@ -688,10 +749,11 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 }
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream) {
-    attn_part_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant);
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, int nh, int nkv) {
+    attn_part_kernel<<<dim3(nh / 4, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant,
+                                                                                       nh, nkv);
     check("attn_part");
-    attn_merge_kernel<<<kDf2Kv * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
+    attn_merge_kernel<<<(nh / 4) * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, nh);
     check("attn_merge");
 }
 
@@ -724,16 +786,25 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1 || ncols > 8) throw std::invalid_argument("df2_gemm: unsupported shape");
     Df2Segs segs;
     int rows = 0;
+    const bool q4 = mats[0].bits == 4;
     for (int i = 0; i < n; ++i) {
         if (mats[i].n_out % 16 != 0) throw std::invalid_argument("df2_gemm: n_out must be a multiple of 16");
+        if ((mats[i].bits == 4) != q4) throw std::invalid_argument("df2_gemm: one launch mixes Q4 and Q8 matrices");
         const int8_t* q = static_cast<const int8_t*>(mats[i].w);
-        segs.s[i] = Df2Seg{q, reinterpret_cast<const __half*>(q + (size_t) mats[i].n_out * n_in), mats[i].y, mats[i].n_out, rows};
+        const size_t qbytes = (size_t) mats[i].n_out * n_in / (q4 ? 2 : 1);
+        segs.s[i] = Df2Seg{q, reinterpret_cast<const __half*>(q + qbytes), mats[i].y, mats[i].n_out, rows};
         rows += mats[i].n_out;
     }
     segs.n = n;
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     cudaStream_t st = (cudaStream_t) stream;
     const int variant = g_gemm_variant != 0 ? g_gemm_variant : (rows % 32 == 0 ? 1 : 2);
+    if (q4) {   // the two production shapes only (the other variants are Q8 bench arms)
+        if (variant == 2 || rows % 32 != 0) gemm8_kernel<2, true, 2, true><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols);
+        else gemm8_kernel<4, true, 2, true><<<rows / 32, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+        check("gemm4");
+        return;
+    }
     switch (variant) {
         case 3: gemm8_kernel<2, false><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
         case 4: gemm8_kernel<1, true, 2><<<rows / 8, 32, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
@@ -774,6 +845,12 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
     check("q8_tile");
 }
 
+void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream) {
+    q4_tile_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(blocks), static_cast<uint8_t*>(qs),
+                                                                                      static_cast<__half*>(dpl), n_in, count);
+    check("q4_tile");
+}
+
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
     if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
     float* cval = reinterpret_cast<float*>(scratch);
@@ -787,8 +864,17 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
-    select_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
+    select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, Df2CbI8{});
     check("select");
+}
+
+void df2_select_i8(const float* hp, const float* unary, const int32_t* tok, const int8_t* pred_q, const float* pred_s, const int8_t* succ_q,
+                   const float* succ_s, const int32_t* rowmap, int rank, int rows, const int32_t* anchor_tok, int32_t* out_tok, float* out_prob,
+                   void* stream) {
+    if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
+    select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, nullptr, nullptr, rank, rows, anchor_tok, out_tok, out_prob,
+                                                              Df2CbI8{pred_q, pred_s, succ_q, succ_s, rowmap});
+    check("select_i8");
 }
 
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {

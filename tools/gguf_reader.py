@@ -29,7 +29,7 @@ GGML_TYPES: dict[int, str] = {
     # Agention's llama.cpp fork (agentionai/llama.cpp): the APR trellis expert types (128-value blocks)
     143: "PTQ1_0", 144: "TQ2_T", 145: "TQK6", 146: "TQK7",
     # pair-trellis family added for Gyro-L (agentionai llama.cpp release/gyro-l)
-    147: "TQP5", 148: "TQP6", 149: "TQP7",
+    147: "TQP5", 148: "TQP6", 149: "TQP7", 150: "TQP4", 151: "TQP3",   # Xolotl K = 4 / 3 (8 Dec, Zac)
 }
 
 # GGUF metadata value type ids
@@ -54,7 +54,7 @@ BLOCK_GEOMETRY: dict[str, tuple[int, int]] = {
     # fp16 scale + trellis stream (32 steps x 8 / 6 / 7 bits); PTQ1_0: 26 B of trits + fp16 scale
     "TQ2_T": (128, 34), "TQK6": (128, 26), "TQK7": (128, 30), "PTQ1_0": (128, 28),
     # TQP5/6/7: fp16 scale + 8*K bytes of a 64-step x K-bit circular stream (K = 5/6/7)
-    "TQP5": (128, 42), "TQP6": (128, 50), "TQP7": (128, 58),
+    "TQP5": (128, 42), "TQP6": (128, 50), "TQP7": (128, 58), "TQP4": (128, 34), "TQP3": (128, 26),
 }
 
 
@@ -83,6 +83,40 @@ class TensorInfo:
         return self.elements // block_elems * block_bytes
 
 
+def split_shared_input_merges(meta: dict, tensors: list) -> list:
+    """llama.cpp's qwen4exp converter (#33626 on) stores the matmuls that read one input as ONE weight [a | b] (rows of a,
+    then rows of b): attn_qkv_gate, ssm_beta_alpha, hc_{attn,ffn}_down_inject.  Listed here as their two halves - views
+    of the same bytes - under Flash-Next's split names, exactly as strata::GgufFile does (include/strata/artifact/
+    gguf_reader.hpp split_shared_input_merges), so a pack's index and the engine agree.  basalt (jesdga95, 11ea13b01)."""
+    arch = meta.get("general.architecture")
+    if not isinstance(arch, str):
+        return tensors
+    num = lambda k: int(meta.get(arch + k, 0) or 0)
+    S, kh, vh = num(".ssm.state_size"), num(".ssm.group_count"), num(".ssm.time_step_rank")
+    lr, hc = num(".hyper_connection.low_rank"), num(".hyper_connection.count")
+    merges = ((".attn_qkv_gate.weight", ".attn_qkv.weight", 2 * kh * S + vh * S, ".attn_gate.weight", vh * S),
+              (".ssm_beta_alpha.weight", ".ssm_beta.weight", vh, ".ssm_alpha.weight", vh),
+              (".hc_attn_down_inject.weight", ".hc_attn_down.weight", lr, ".hc_attn_inject.weight", hc),
+              (".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", lr, ".hc_ffn_inject.weight", hc))
+    names = {t.name for t in tensors}
+    out = []
+    for t in tensors:
+        m = next((mm for mm in merges if t.name.startswith("blk.") and t.name.endswith(mm[0])), None) \
+            if len(t.shape) == 2 else None
+        geom = BLOCK_GEOMETRY.get(t.type_name)
+        if m is None or not m[2] or not m[4] or t.shape[1] != m[2] + m[4] or geom is None or t.shape[0] % geom[0]:
+            out.append(t)
+            continue
+        stem = t.name[:-len(m[0])]
+        if stem + m[1] in names or stem + m[3] in names:
+            out.append(t)
+            continue
+        row_bytes = t.shape[0] // geom[0] * geom[1]
+        out.append(dataclasses.replace(t, name=stem + m[1], shape=[t.shape[0], m[2]]))
+        out.append(dataclasses.replace(t, name=stem + m[3], shape=[t.shape[0], m[4]], offset=t.offset + m[2] * row_bytes))
+    return out
+
+
 _META_FMT = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i",
              "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}
 
@@ -102,6 +136,7 @@ class GGUFFile:
             except ValueError as e:
                 raise ValueError(f"{self.path.name}: {e}") from None
         self.data_start = self._data_start
+        self.tensors = split_shared_input_merges(self.metadata, self.tensors)
 
     # ------------------------------------------------------------------ internals
     def _read(self, fh, n: int) -> bytes:

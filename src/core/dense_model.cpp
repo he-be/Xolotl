@@ -5,6 +5,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/dense_arch.hpp"
 #include "strata/kernels/dense_kernels.hpp"
+#include "strata/kernels/dense_looped.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/native_gdn.hpp"
@@ -29,6 +30,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <map>
 #include <mutex>
@@ -193,12 +195,30 @@ constexpr uint32_t kF32 = 0, kF16 = 1, kBF16 = 30;
 constexpr int NC = DenseModel::kMaxCols;
 
 // The GGUF types a quantized weight may have: exactly what native_mmvq takes.
-const char* kSupported = "Q4_0, Q5_0, Q8_0, Q2_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS";
+const char* kSupported = "Q4_0, Q5_0, Q8_0, Q2_0, PTQ1_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS";
+
+// xolotl (Bonsai): a prism.hadamard-folded weight W_f = W*D*H reads y = H*(D*P(x)) instead of x (dense_hadamard_rows).
+struct HRot {
+    const float* signs = nullptr;   // device, `width` values of +/-1; null = identity
+    int width = 0, block = 0;
+    int hd = 0, nk = 0, rep = 0;    // GDN value-head regroup (ssm_out only), rep <= 1 = none
+};
 
 struct QMat {
     void* dev = nullptr;
     int type = -1;
     int n_in = 0, n_out = 0;
+    const HRot* hr = nullptr;       // non-null: the input must be Hadamard-transformed first
+    const struct Lora* lora = nullptr;   // non-null: + scale * B (A x) on the output (x primal)
+};
+
+// xolotl: one projection's low-rank adapter, on the device
+struct Lora {
+    float* a = nullptr;             // [rank][n_in]
+    float* b = nullptr;             // [n_out][rank]
+    int rank = 0;
+    float scale = 1.0f;             // adapter scale * alpha / rank
+    const Lora* next = nullptr;     // stacked adapter on the same projection (--lora under a --looped pass LoRA)
 };
 
 struct Layer {
@@ -269,6 +289,7 @@ bool dequant_row(uint32_t type, const uint8_t* src, int n, float* out) {
         case 20: strata::dequantize_iq4_nl(blk, o); break;
         case 23: strata::dequantize_iq4_xs(blk, o); break;
         case 42: strata::dequantize_q2_0(blk, o); break;
+        case 143: strata::dequantize_ptq1_0(blk, o); break;
         default: return false;
         }
     }
@@ -467,6 +488,7 @@ struct DenseModel::Impl {
     int il_n_in = 0;
     int64_t max_context = 0;
 
+    uint64_t ptq1_q2_bytes = 0;                    // PTQ1_0 files: the largest matrix as Q2_0 (the prompt path's copy)
     // ---- the batched prompt path (prefill_setup() / prefill()); see the block definitions below.
 #ifdef STRATA_DENSE_MMQ
     struct Pf {
@@ -478,6 +500,10 @@ struct DenseModel::Impl {
         float *q_full = nullptr, *qcur = nullptr, *kcur = nullptr, *vcur = nullptr;
         float *attn = nullptr, *attn32 = nullptr;
         float *ffn_g = nullptr, *ffn_u = nullptr, *ffn_h = nullptr;
+        float* hbuf = nullptr;                  // prism.hadamard files only: the transformed activations, T * max_in
+        void* q2 = nullptr;                     // PTQ1_0 files only: one matrix expanded to Q2_0 for the MMQ (lossless)
+        const float* primal = nullptr;          // the rows the last pf_quantize() was given (LoRA reads them)
+        int primal_in = 0;
         float *mhc_R = nullptr, *mhc_br = nullptr, *mhc_cf = nullptr;   // mHC files only: [T][S][E], [T][E], [T][2S+S*S]
         float* stage = nullptr;                 // pinned embedding stage, T rows
         int32_t* pos_dev = nullptr;             // the position of every row, for RoPE
@@ -663,7 +689,277 @@ struct DenseModel::Impl {
             ++host_tensors;
         }
         out = QMat{dev, (int) t.type, n_in, n_out};
+        out.hr = hrot_for(name, n_in);
+        out.lora = lora_for(name, n_in, n_out);
         total += bytes;
+        return true;
+    }
+
+    // ---- prism.hadamard (Ternary Bonsai): folded weights, their sign vectors, and the latent embedding table
+    std::map<std::string, int> hd_weights;          // folded weight name -> block size
+    std::map<int, std::vector<float>> hd_signs;     // width -> +/-1 (explicit sign mode); empty map = identity
+    std::map<int, float*> hd_signs_dev;
+    std::deque<HRot> hd_rots;                       // stable addresses: QMat::hr points in here
+    std::set<std::string> hd_used;                  // folded weights actually uploaded
+    int hd_inv_block = 0;                           // > 0: token_embd rows are latent, e = D*(H*row)
+    int hd_v_heads = 0, hd_k_heads = 0;             // GDN geometry for the ssm_out regroup
+    bool hd_v_grouped = false;
+    float* hbuf = nullptr;                          // decode scratch for the transformed activations, NC * max_in
+    bool hadamard() const { return !hd_weights.empty(); }
+
+    // ---- LoRA adapters (DenseOptions::lora + more_loras): weight name -> a chain of A/B on the device
+    struct Adapter {
+        std::unique_ptr<strata::GgufFile> file;
+        std::string path;
+        float scale = 1.0f, alpha = 0.0f;
+        std::set<std::string> used;
+    };
+    std::vector<Adapter> adapters;
+    std::deque<Lora> loras;
+    std::set<std::string> lora_used;               // projections any adapter touches
+    const Lora* lora_for(const std::string& name, int n_in, int n_out) {
+        const Lora* head = nullptr;
+        for (auto& ad : adapters) {
+            const strata::TensorInfo* ta = nullptr;
+            const strata::TensorInfo* tb = nullptr;
+            for (const auto& t : ad.file->tensors()) {
+                if (t.name == name + ".lora_a") ta = &t;
+                else if (t.name == name + ".lora_b") tb = &t;
+            }
+            if (!ta && !tb) continue;
+            if (!ta || !tb) throw std::runtime_error("LoRA " + ad.path + ": " + name + " has only one of lora_a / lora_b");
+            // ggml order: lora_a ne = {n_in, rank}, lora_b ne = {rank, n_out}
+            if (ta->shape.size() != 2 || tb->shape.size() != 2) throw std::runtime_error("LoRA " + ad.path + ": " + name + " is not 2-D");
+            const int64_t r = (int64_t) ta->shape[1];
+            if ((int64_t) ta->shape[0] != n_in || (int64_t) tb->shape[0] != r || (int64_t) tb->shape[1] != n_out || r < 1 || r > 16)
+                throw std::runtime_error("LoRA " + ad.path + ": " + name + " has the wrong shape (or rank > 16)");
+            std::vector<float> ha((size_t) (r * n_in)), hb((size_t) (r * n_out));
+            if (!dequant_row(ta->type, ad.file->tensor_data(*ta), (int) ha.size(), ha.data()) ||
+                !dequant_row(tb->type, ad.file->tensor_data(*tb), (int) hb.size(), hb.data()))
+                throw std::runtime_error("LoRA " + ad.path + ": " + name + " is not F32 / F16 / BF16");
+            Lora L;
+            L.rank = (int) r;
+            L.scale = ad.scale * (ad.alpha > 0.0f ? ad.alpha / (float) r : 1.0f);
+            if (cudaMalloc(&L.a, ha.size() * 4) != cudaSuccess || cudaMalloc(&L.b, hb.size() * 4) != cudaSuccess)
+                throw std::runtime_error("LoRA: no VRAM for " + name);
+            allocations.push_back(L.a);
+            allocations.push_back(L.b);
+            cudaMemcpy(L.a, ha.data(), ha.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(L.b, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice);
+            L.next = head;                          // adapters on the same projection chain; lora_add sums them
+            ad.used.insert(name);
+            lora_used.insert(name);
+            loras.push_back(L);
+            head = &loras.back();
+        }
+        return head;
+    }
+    void lora_add(const QMat& w, const float* x, float* y, int cols, void* s) {
+        for (const Lora* l = w.lora; l; l = l->next) dense_lora_apply(x, l->a, l->b, y, w.n_in, w.n_out, l->rank, cols, l->scale, s);
+    }
+
+    // ---- xolotl: Looped-Qwen3.8 retrofit adapter (DenseOptions::looped, tools/looped/looped_to_gguf.py).  The plan is
+    // [0, cs) + T x [cs, ce) + [ce, n): every execution of a core layer has its own KV / GDN state (the layer-schedule
+    // machinery).  Pass 0 is the stock model; passes p >= 1 enter through the WorkspaceEntry, run a CrossPassMixer
+    // before each core layer and carry pass-gated LoRA; the coda layers carry their own LoRA; LoopCD-Hidden (omega)
+    // extrapolates the last pass before the coda.  All pass-dependent gates are folded into the file for one T.
+    struct LoopSlot { int pass = -1, core = -1; };
+    struct LoopMix { float *norm = nullptr, *a = nullptr, *b = nullptr; std::vector<float*> g, dk; };
+    std::unique_ptr<strata::GgufFile> loop_file;
+    int loop_T = 0, loop_cs = 0, loop_ce = 0, loop_R = 0;
+    float loop_omega = 0.0f;
+    bool loop_ref_first = false;
+    std::vector<LoopSlot> loop_slots;
+    float *ws_norm_s = nullptr, *ws_norm_a = nullptr, *ws_ea = nullptr, *ws_eb = nullptr;
+    std::vector<float*> ws_tg, ws_gm;
+    std::vector<LoopMix> loop_mix;
+    std::deque<Lora> loop_loras;
+    std::map<std::string, float*> loop_dev;         // loaded loop tensors by name (lora_a shared across passes)
+    float *lp_anchor = nullptr, *lp_mprev = nullptr, *lp_mref = nullptr, *lp_t1 = nullptr, *lp_t2 = nullptr, *lp_h = nullptr;
+    int lp_cap = 0, lp_E = 0;
+    const strata::TensorInfo* loop_find(const std::string& name) const {
+        for (const auto& t : loop_file->tensors()) if (t.name == name) return &t;
+        return nullptr;
+    }
+    // a loop tensor on the device (F32), `count` values expected; cached by name
+    float* loop_tensor(const std::string& name, uint64_t count, std::vector<float>* host = nullptr) {
+        const strata::TensorInfo* t = loop_find(name);
+        if (!t) throw std::runtime_error("looped: the adapter has no " + name);
+        uint64_t n = 1;
+        for (auto d : t->shape) n *= d;
+        if (n != count) throw std::runtime_error("looped: " + name + " has " + std::to_string(n) + " values, expected " + std::to_string(count));
+        std::vector<float> h(n);
+        if (!dequant_row(t->type, loop_file->tensor_data(*t), (int) n, h.data())) throw std::runtime_error("looped: " + name + " is not F32");
+        if (host) *host = h;
+        const auto it = loop_dev.find(name);
+        if (it != loop_dev.end()) return it->second;
+        float* d = nullptr;
+        if (cudaMalloc(&d, n * 4) != cudaSuccess) throw std::runtime_error("looped: no VRAM for " + name);
+        allocations.push_back(d);
+        cudaMemcpy(d, h.data(), n * 4, cudaMemcpyHostToDevice);
+        loop_dev[name] = d;
+        return d;
+    }
+    int loop_rank(const std::string& name) const {
+        const strata::TensorInfo* t = loop_find(name);
+        return t ? (int) t->shape[1] : 0;   // numpy [r, n_in] -> ggml ne {n_in, r}
+    }
+    // attach pass p's (or the coda's, tag "coda") LoRA to one quantized projection of a slot
+    void loop_attach(QMat& w, const std::string& base, const std::string& tag) {
+        const int r = loop_rank(base + ".lora_a");
+        if (!r) return;
+        if (r > 16) throw std::runtime_error("looped: " + base + " rank > 16");
+        Lora L;
+        L.rank = r;
+        L.scale = 1.0f;                             // the file's B already carries alpha/r and the pass gate
+        L.a = loop_tensor(base + ".lora_a", (uint64_t) r * w.n_in);
+        L.b = loop_tensor(base + "." + tag + ".lora_b", (uint64_t) w.n_out * r);
+        L.next = w.lora;                            // keep a --lora adapter (e.g. Concept) on this projection
+        loop_loras.push_back(L);
+        w.lora = &loop_loras.back();
+    }
+    // ssm_alpha / ssm_beta are float matrices [VH][E] used directly; the slot gets its own folded copy W + B A
+    float* loop_fold(const float* W, int n_out, int n_in, const std::string& base, const std::string& tag) {
+        const int r = loop_rank(base + ".lora_a");
+        if (!r) return const_cast<float*>(W);
+        std::vector<float> a, b, w((size_t) n_out * n_in);
+        loop_tensor(base + ".lora_a", (uint64_t) r * n_in, &a);
+        loop_tensor(base + "." + tag + ".lora_b", (uint64_t) n_out * r, &b);
+        cudaMemcpy(w.data(), W, w.size() * 4, cudaMemcpyDeviceToHost);
+        for (int o = 0; o < n_out; ++o)
+            for (int k = 0; k < r; ++k) {
+                const float bk = b[(size_t) o * r + k];
+                const float* ak = a.data() + (size_t) k * n_in;
+                float* wo = w.data() + (size_t) o * n_in;
+                for (int j = 0; j < n_in; ++j) wo[j] += bk * ak[j];
+            }
+        float* d = nullptr;
+        if (cudaMalloc(&d, w.size() * 4) != cudaSuccess) throw std::runtime_error("looped: no VRAM for " + base);
+        allocations.push_back(d);
+        cudaMemcpy(d, w.data(), w.size() * 4, cudaMemcpyHostToDevice);
+        return d;
+    }
+    void loop_ensure(int cols, void* s) {
+        if (cols <= lp_cap) return;
+        cudaStreamSynchronize((cudaStream_t) s);
+        for (float* p : {lp_anchor, lp_mprev, lp_mref, lp_t1, lp_t2, lp_h}) if (p) cudaFree(p);
+        const size_t eb = (size_t) cols * lp_E * 4;
+        if (cudaMalloc(&lp_anchor, eb) != cudaSuccess || cudaMalloc(&lp_mprev, eb) != cudaSuccess ||
+            cudaMalloc(&lp_mref, eb) != cudaSuccess || cudaMalloc(&lp_t1, eb) != cudaSuccess ||
+            cudaMalloc(&lp_t2, eb) != cudaSuccess || cudaMalloc(&lp_h, (size_t) cols * loop_R * 4) != cudaSuccess)
+            throw std::runtime_error("looped: no VRAM for the pass buffers (" + std::to_string(cols) + " columns)");
+        lp_cap = cols;
+    }
+    // XOLOTL_LOOPED_DUMP=<dir>: the first call of the hooks on (pass 1, core 0) writes x_in, anchor, m_prev, x_out
+    // (n x E float32 each) so tools/looped/check_hook.py can recompute WorkspaceEntry + mixer 0 in numpy
+    int loop_dumped = 0;
+    // ---- xolotl: --wsp-capture accumulators (device).  Masks are float per sequence position.
+    float *wsp_think = nullptr, *wsp_pre = nullptr;            // [cap]
+    int64_t wsp_cap = 0, wsp_off = 0;                          // mask capacity; the chunk's first position
+    int wsp_l = -1;                                            // the slot whose FFN runs (-1 = off)
+    float *wsp_res_think = nullptr, *wsp_res_pre = nullptr;    // [n_slot][E]
+    float *wsp_ffn_in = nullptr, *wsp_ffn_norm = nullptr;      // [n_slot][n_ff], [n_slot]
+    double wsp_n_think = 0, wsp_n_pre = 0;
+    bool wsp_on() const { return wsp_think != nullptr; }
+    void loop_dump(const char* tag, const float* d, int n) {
+        const char* dir = std::getenv("XOLOTL_LOOPED_DUMP");
+        if (!dir) return;
+        std::vector<float> h((size_t) n * lp_E);
+        cudaDeviceSynchronize();
+        cudaMemcpy(h.data(), d, h.size() * 4, cudaMemcpyDeviceToHost);
+        const std::string f = std::string(dir) + "/" + tag + ".f32";
+        if (FILE* fp = std::fopen(f.c_str(), "wb")) { std::fwrite(h.data(), 4, h.size(), fp); std::fclose(fp); }
+    }
+    void loop_pre(int si, float* x, int n, void* s) {
+        const LoopSlot& ls = loop_slots[(size_t) si];
+        if (ls.core < 0) return;
+        const bool dump = !loop_dumped && ls.pass == 1 && ls.core == 0 && std::getenv("XOLOTL_LOOPED_DUMP");
+        if (dump) { loop_dump("x_in", x, n); loop_dump("anchor", lp_anchor, n); loop_dump("mprev", lp_mprev, n); }
+        struct Done { DenseModel::Impl* I; bool on; float* x; int n; ~Done() { if (on) { I->loop_dump("x_out", x, n); I->loop_dumped = 1; } } } done{this, dump, x, n};
+        const int E = lp_E, R = loop_R;
+        loop_ensure(n, s);
+        if (ls.pass == 0) {
+            if (ls.core == 0) cudaMemcpyAsync(lp_anchor, x, (size_t) n * E * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) s);
+            return;
+        }
+        if (ls.core == 0) {   // WorkspaceEntry(anchor, m_prev)
+            dense_rms_norm(lp_mprev, ws_norm_s, lp_t1, n, E, 1e-5f, s);    // ns
+            dense_rms_norm(lp_anchor, ws_norm_a, lp_t2, n, E, 1e-5f, s);   // na
+            looped_lowrank_a(lp_t1, E, ws_ea, 2 * E, E, lp_h, R, n, false, s);
+            looped_lowrank_a(lp_t2, E, ws_ea + E, 2 * E, E, lp_h, R, n, true, s);
+            looped_lowrank_b(lp_h, R, ws_eb, lp_t2, E, n, s);             // delta (na is spent)
+            looped_ws_combine(x, lp_anchor, lp_t1, lp_t2, ws_tg[(size_t) ls.pass], ws_gm[(size_t) ls.pass], E, n, s);
+        }
+        const LoopMix& m = loop_mix[(size_t) ls.core];   // CrossPassMixer_i(x, m_prev)
+        dense_rms_norm(lp_mprev, m.norm, lp_t1, n, E, 1e-5f, s);
+        looped_lowrank_a(lp_t1, E, m.a, E, E, lp_h, R, n, false, s);
+        looped_lowrank_b(lp_h, R, m.b, lp_t2, E, n, s);
+        looped_mix_combine(x, lp_t2, m.g[(size_t) ls.pass], m.dk[(size_t) ls.pass], E, n, s);
+    }
+    void loop_post(int si, float* x, int n, void* s) {
+        const LoopSlot& ls = loop_slots[(size_t) si];
+        if (ls.core != loop_ce - loop_cs - 1) return;
+        const size_t b = (size_t) n * lp_E * 4;
+        if (ls.pass == loop_T - 1) {
+            if (loop_omega != 0.0f) looped_loopcd(x, loop_ref_first ? lp_mref : lp_mprev, loop_omega, lp_E, n, s);
+            return;
+        }
+        if (ls.pass == 0 && loop_ref_first) cudaMemcpyAsync(lp_mref, x, b, cudaMemcpyDeviceToDevice, (cudaStream_t) s);
+        cudaMemcpyAsync(lp_mprev, x, b, cudaMemcpyDeviceToDevice, (cudaStream_t) s);
+    }
+    const float* act_primal = nullptr;              // the rows the last quantize() was given, before any transform
+    int act_cols = 0;
+
+    const HRot* hrot_for(const std::string& name, int n_in) {
+        const auto it = hd_weights.find(name);
+        if (it == hd_weights.end()) return nullptr;
+        hd_used.insert(name);
+        HRot r;
+        r.width = n_in;
+        r.block = it->second;
+        if (!hd_signs.empty()) {
+            const auto sd = hd_signs_dev.find(n_in);
+            if (sd == hd_signs_dev.end()) throw std::runtime_error("prism.hadamard has no sign vector for width " + std::to_string(n_in) + " (" + name + ")");
+            r.signs = sd->second;
+        }
+        if (hd_v_grouped && name.find(".ssm_out.") != std::string::npos) {
+            if (hd_k_heads <= 0 || hd_v_heads <= 0 || hd_v_heads % hd_k_heads || n_in % hd_v_heads)
+                throw std::runtime_error("prism.hadamard: bad GDN head geometry for " + name);
+            r.hd = n_in / hd_v_heads;
+            r.nk = hd_k_heads;
+            r.rep = hd_v_heads / hd_k_heads;
+        }
+        for (const HRot& o : hd_rots)
+            if (o.signs == r.signs && o.width == r.width && o.block == r.block && o.hd == r.hd && o.nk == r.nk && o.rep == r.rep) return &o;
+        hd_rots.push_back(r);
+        return &hd_rots.back();
+    }
+
+    // e = D * (H * row) in place, for a latent (inverse-listed) token_embd row of E values
+    void hd_inverse_row(float* e, int E) const {
+        const int B = hd_inv_block;
+        const float sc = 1.0f / std::sqrt((float) B);
+        for (int b0 = 0; b0 < E; b0 += B) {
+            float* v = e + b0;
+            for (int len = 1; len < B; len <<= 1)
+                for (int i = 0; i < B; i += 2 * len)
+                    for (int j = i; j < i + len; ++j) {
+                        const float a = v[j], c = v[j + len];
+                        v[j] = a + c;
+                        v[j + len] = a - c;
+                    }
+            for (int i = 0; i < B; ++i) v[i] *= sc;
+        }
+        if (!hd_signs.empty()) {
+            const auto sd = hd_signs.find(E);
+            if (sd != hd_signs.end())
+                for (int i = 0; i < E; ++i) e[i] *= sd->second[(size_t) i];
+        }
+    }
+    // one token_embd row -> primal floats (dequantize, then undo the latent rotation when the table is folded)
+    bool embd_row(uint32_t type, const uint8_t* row, int E, float* out) const {
+        if (!dequant_row(type, row, E, out)) return false;
+        if (hd_inv_block > 0) hd_inverse_row(out, E);
         return true;
     }
 
@@ -697,7 +993,7 @@ struct DenseModel::Impl {
                 continue;
             }
             const uint8_t* row = src.f.file->tensor_data(*src.f.tensor) + (size_t) toks[j] * src.row_bytes;
-            if (!dequant_row(src.type, row, E, st + (size_t) j * E)) { err = "dense model: embedding dequantization"; return false; }
+            if (!embd_row(src.type, row, E, st + (size_t) j * E)) { err = "dense model: embedding dequantization"; return false; }
         }
         cudaMemcpyAsync(dst, st, (size_t) n * E * 4, cudaMemcpyHostToDevice, stream);
         cudaEventRecord(embed_done, stream);
@@ -719,6 +1015,10 @@ struct DenseModel::Impl {
     const float* act_src = nullptr;   ///< the FP32 rows the last quantize() read (valid until they are overwritten)
     int act_n_in = 0;
     void gemv(const QMat& w, float* y, int n, void* s) {
+        gemv_base(w, y, n, s);
+        if (w.lora && w.n_in == act_n_in) lora_add(w, act_primal, y, n, s);
+    }
+    void gemv_base(const QMat& w, float* y, int n, void* s) {
         PScope ps(&prof, w.type == 12 ? Prof::GEMV_Q4K : w.type == 14 ? Prof::GEMV_Q6K : w.type == 8 ? Prof::GEMV_Q80 : Prof::GEMV_OTHER, s);
         if (w.type == 8 && act_src != nullptr && w.n_in == act_n_in && act_f32_on()) {
             dense_gemv_q80_f32(w.dev, act_src, y, w.n_in, w.n_out, n, s);
@@ -734,8 +1034,14 @@ struct DenseModel::Impl {
         }
         native_mmvq(w.type, w.dev, q8_1, y, w.n_in, w.n_out, n, s);
     }
-    void quantize(const float* x, int n_in, int n, void* s) {
+    void quantize(const float* x, int n_in, int n, void* s, const HRot* hr = nullptr) {
         PScope ps(&prof, Prof::QUANT, s);
+        act_primal = x;
+        act_cols = n;
+        if (hr) {
+            dense_hadamard_rows(x, hbuf, hr->signs, n_in, n, hr->block, hr->hd, hr->nk, hr->rep, s);
+            x = hbuf;
+        }
         native_quantize_q8_1(x, q8_1, n_in, n, s);
         il_ready = false;
         il_n_in = n_in;
@@ -757,7 +1063,7 @@ struct DenseModel::Impl {
 
 #ifdef STRATA_DENSE_MMQ
     // ---- the same blocks over a chunk of T tokens, reading and writing Pf instead of the NC-column buffers.
-    void pf_quantize(const float* src, int wtype, int n_in, int64_t T, void* s);
+    void pf_quantize(const float* src, int wtype, int n_in, int64_t T, void* s, const HRot* hr = nullptr);
     void pf_gemv(const QMat& w, float* y, int64_t T, void* s);
     void pf_gdn_block(const DenseConfig& c, Layer& L, int64_t T, void* s);
     void pf_attn_block(const DenseConfig& c, const QMat& wq, const QMat& wk, const QMat& wv, const QMat& wo,
@@ -777,10 +1083,11 @@ struct DenseModel::Impl {
 void DenseModel::Impl::gdn_block(const DenseConfig& c, Layer& L, int n, bool snapshot, void* s) {
     const int C = c.conv_channels(), V = c.value_dim(), E = c.n_embd;
     const int S = c.ssm_state, KH = c.ssm_k_heads, VH = c.ssm_v_heads, qk = S * KH;
-    quantize(xn, E, n, s);
+    quantize(xn, E, n, s, L.qkv.hr);
     gemv(L.qkv, qkv, n, s);
     gemv(L.z, z, n, s);
     if (L.ab_quant) {                               // the scratch still holds xn: nothing quantized in between
+        if (L.alpha_q.hr != L.qkv.hr) quantize(xn, E, n, s, L.alpha_q.hr);   // prism.hadamard: alpha/beta are not folded
         gemv(L.alpha_q, alpha, n, s);
         gemv(L.beta_q, beta, n, s);
     } else {
@@ -803,14 +1110,14 @@ void DenseModel::Impl::gdn_block(const DenseConfig& c, Layer& L, int n, bool sna
     dense_gdn_gates(alpha, L.dt, L.ssm_a, gate, beta, VH, n, s);
     dense_gdn_rec_chunk(L.state, h, gate, beta, z, L.ssm_norm, c.rms_eps, y, KH, VH, n, snaps, s);
     }
-    quantize(y, V, n, s);
+    quantize(y, V, n, s, L.ssm_out.hr);
     gemv(L.ssm_out, mix, n, s);
 }
 
 void DenseModel::Impl::attn_block(const DenseConfig& c, const QMat& wq, const QMat& wk, const QMat& wv, const QMat& wo,
                                   const float* qn, const float* kn, uint16_t* kc, uint16_t* vc, int n, int pos0, void* s) {
     const int E = c.n_embd, H = c.n_head, HK = c.n_head_kv, D = c.head_dim;
-    quantize(xn, E, n, s);
+    quantize(xn, E, n, s, wq.hr);
     gemv(wq, q_full, n, s);
     gemv(wk, kcur, n, s);
     gemv(wv, vcur, n, s);
@@ -836,18 +1143,18 @@ void DenseModel::Impl::attn_block(const DenseConfig& c, const QMat& wq, const QM
     dense_attn_decode_multi_fmt(qcur, kc, vc, kfmt, vfmt, attn, attn_scratch, H, HK, D, pos0 + 1, n, (int) max_context, scale, s);
     dense_gate_apply(attn, q_full, attn32, n * H, H, D, s);
     }
-    quantize(attn32, H * D, n, s);
+    quantize(attn32, H * D, n, s, wo.hr);
     gemv(wo, mix, n, s);
 }
 
 // The FFN itself over n columns: `xn` holds the mixer's input, `mix` receives the output.  No residual add - the
 // caller owns the residual (add_inplace on a plain model, gr_write on a hyper-connection one).
 void DenseModel::Impl::ffn_matmul(const DenseConfig& c, const QMat& g, const QMat& u, const QMat& d, int n, void* s) {
-    quantize(xn, c.n_embd, n, s);
+    quantize(xn, c.n_embd, n, s, g.hr);
     gemv(g, ffn_g, n, s);
     gemv(u, ffn_u, n, s);
     dense_swiglu(ffn_g, ffn_u, ffn_h, (int64_t) n * c.n_ff, s);
-    quantize(ffn_h, c.n_ff, n, s);
+    quantize(ffn_h, c.n_ff, n, s, d.hr);
     gemv(d, mix, n, s);
 }
 
@@ -879,8 +1186,15 @@ void DenseModel::Impl::hc_read(const Layer& L, bool attn_mixer, float eps, int n
 
 /// q8_1 activations for the next pf_gemv().  The layout MMQ wants depends on the WEIGHT type, so every type change
 /// needs its own pass over the activations.
-void DenseModel::Impl::pf_quantize(const float* src, int wtype, int n_in, int64_t T, void* s) {
+void DenseModel::Impl::pf_quantize(const float* src, int wtype, int n_in, int64_t T, void* s, const HRot* hr) {
     PScope ps(&prof, Prof::QUANT, s);
+    if (wtype == 143) wtype = 42;            // PTQ1_0 goes through the Q2_0 MMQ (pf_gemv expands it): Q2_0's layout
+    pf->primal = src;
+    pf->primal_in = n_in;
+    if (hr) {
+        dense_hadamard_rows(src, pf->hbuf, hr->signs, n_in, (int) T, hr->block, hr->hd, hr->nk, hr->rep, s);
+        src = pf->hbuf;
+    }
     strata::prefill::mmq::quantize(src, nullptr, pf->xq, wtype, n_in, n_in, T, s);
 }
 
@@ -891,9 +1205,14 @@ void DenseModel::Impl::pf_gemv(const QMat& w, float* y, int64_t T, void* s) {
     strata::prefill::mmq::Product p;
     p.w = w.dev;
     p.type = w.type;
+    if (w.type == 143) {                      // PTQ1_0: no MMQ of its own yet; the same trits as Q2_0, expanded per call
+        native_ptq1_0_to_q2_0(w.dev, pf->q2, (size_t) w.n_in * (size_t) w.n_out, s);
+        p.w = pf->q2;
+        p.type = 42;
+    }
     p.w_rows = w.n_out;
     p.w_cols = w.n_in;
-    p.expert_bytes = strata::prefill::mmq::matrix_bytes(w.type, w.n_out, w.n_in);   // one group: never stepped over
+    p.expert_bytes = strata::prefill::mmq::matrix_bytes(p.type, w.n_out, w.n_in);   // one group: never stepped over
     p.n = 1;
     p.xq = pf->xq;
     p.bounds = pf->bounds;                    // {0, T}
@@ -903,19 +1222,20 @@ void DenseModel::Impl::pf_gemv(const QMat& w, float* y, int64_t T, void* s) {
     p.dst = y;
     p.ld_dst = w.n_out;
     pf->ctx.run(p, s);
+    if (w.lora && w.n_in == pf->primal_in) lora_add(w, pf->primal, y, (int) T, s);
 }
 
 void DenseModel::Impl::pf_gdn_block(const DenseConfig& c, Layer& L, int64_t T, void* s) {
     const int C = c.conv_channels(), V = c.value_dim(), E = c.n_embd;
     const int S = c.ssm_state, KH = c.ssm_k_heads, VH = c.ssm_v_heads;
-    pf_quantize(pf->xn, L.qkv.type, E, T, s);
+    pf_quantize(pf->xn, L.qkv.type, E, T, s, L.qkv.hr);
     pf_gemv(L.qkv, pf->qkv, T, s);
-    if (L.z.type != L.qkv.type) pf_quantize(pf->xn, L.z.type, E, T, s);
+    if (L.z.type != L.qkv.type || L.z.hr != L.qkv.hr) pf_quantize(pf->xn, L.z.type, E, T, s, L.z.hr);
     pf_gemv(L.z, pf->z, T, s);
     if (L.ab_quant) {                         // the two tiny projections, quantized in the file
-        if (L.alpha_q.type != L.z.type) pf_quantize(pf->xn, L.alpha_q.type, E, T, s);
+        if (L.alpha_q.type != L.z.type || L.alpha_q.hr != L.z.hr) pf_quantize(pf->xn, L.alpha_q.type, E, T, s, L.alpha_q.hr);
         pf_gemv(L.alpha_q, pf->alpha, T, s);
-        if (L.beta_q.type != L.alpha_q.type) pf_quantize(pf->xn, L.beta_q.type, E, T, s);
+        if (L.beta_q.type != L.alpha_q.type || L.beta_q.hr != L.alpha_q.hr) pf_quantize(pf->xn, L.beta_q.type, E, T, s, L.beta_q.hr);
         pf_gemv(L.beta_q, pf->beta, T, s);
     } else {
         dense_gemv_f32_rows(L.alpha_w, pf->xn, pf->alpha, E, VH, (int) T, s);
@@ -932,7 +1252,7 @@ void DenseModel::Impl::pf_gdn_block(const DenseConfig& c, Layer& L, int64_t T, v
         dense_gdn_gates(pf->alpha, L.dt, L.ssm_a, pf->gate, pf->beta, VH, (int) T, s);
         dense_gdn_rec_chunk(L.state, pf->h, pf->gate, pf->beta, pf->z, L.ssm_norm, c.rms_eps, pf->y, KH, VH, (int) T, {}, s);
     }
-    pf_quantize(pf->y, L.ssm_out.type, V, T, s);
+    pf_quantize(pf->y, L.ssm_out.type, V, T, s, L.ssm_out.hr);
     pf_gemv(L.ssm_out, pf->mix, T, s);
 }
 
@@ -940,11 +1260,11 @@ void DenseModel::Impl::pf_attn_block(const DenseConfig& c, const QMat& wq, const
                                      const QMat& wo, const float* qn, const float* kn, uint16_t* kc, uint16_t* vc,
                                      int64_t T, int pos0, void* s) {
     const int E = c.n_embd, H = c.n_head, HK = c.n_head_kv, D = c.head_dim;
-    pf_quantize(pf->xn, wq.type, E, T, s);
+    pf_quantize(pf->xn, wq.type, E, T, s, wq.hr);
     pf_gemv(wq, pf->q_full, T, s);
-    if (wk.type != wq.type) pf_quantize(pf->xn, wk.type, E, T, s);
+    if (wk.type != wq.type || wk.hr != wq.hr) pf_quantize(pf->xn, wk.type, E, T, s, wk.hr);
     pf_gemv(wk, pf->kcur, T, s);
-    if (wv.type != wk.type) pf_quantize(pf->xn, wv.type, E, T, s);
+    if (wv.type != wk.type || wv.hr != wk.hr) pf_quantize(pf->xn, wv.type, E, T, s, wv.hr);
     pf_gemv(wv, pf->vcur, T, s);
     const float scale = 1.0f / std::sqrt((float) D);
     {
@@ -961,7 +1281,7 @@ void DenseModel::Impl::pf_attn_block(const DenseConfig& c, const QMat& wq, const
         dense_attn_chunk_fmt(pf->qcur, kc, vc, kfmt, vfmt, pf->attn, (int) T, pos0, H, HK, D, (int) max_context, scale, s);
         dense_gate_apply(pf->attn, pf->q_full, pf->attn32, (int) (T * H), H, D, s);
     }
-    pf_quantize(pf->attn32, wo.type, H * D, T, s);
+    pf_quantize(pf->attn32, wo.type, H * D, T, s, wo.hr);
     pf_gemv(wo, pf->mix, T, s);
 }
 
@@ -977,13 +1297,16 @@ void DenseModel::Impl::pf_ffn_block(const DenseConfig& c, const QMat& g, const Q
 void DenseModel::Impl::pf_ffn_matmul(const DenseConfig& c, const QMat& g, const QMat& u, const QMat& d, int64_t T,
                                      void* s) {
     const int E = c.n_embd;
-    pf_quantize(pf->xn, g.type, E, T, s);
+    pf_quantize(pf->xn, g.type, E, T, s, g.hr);
     pf_gemv(g, pf->ffn_g, T, s);
-    if (u.type != g.type) pf_quantize(pf->xn, u.type, E, T, s);
+    if (u.type != g.type || u.hr != g.hr) pf_quantize(pf->xn, u.type, E, T, s, u.hr);
     pf_gemv(u, pf->ffn_u, T, s);
     dense_swiglu(pf->ffn_g, pf->ffn_u, pf->ffn_h, (int64_t) T * c.n_ff, s);
-    pf_quantize(pf->ffn_h, d.type, c.n_ff, T, s);
+    if (wsp_on() && wsp_l >= 0)
+        strata::kernels::wsp_colsum(pf->ffn_h, c.n_ff, wsp_think + wsp_off, (int) T, wsp_ffn_in + (size_t) wsp_l * c.n_ff, s);
+    pf_quantize(pf->ffn_h, d.type, c.n_ff, T, s, d.hr);
     pf_gemv(d, pf->mix, T, s);
+    if (wsp_on() && wsp_l >= 0) strata::kernels::wsp_rownorm(pf->mix, c.n_embd, wsp_think + wsp_off, (int) T, wsp_ffn_norm + wsp_l, s);
 }
 #endif  // STRATA_DENSE_MMQ
 
@@ -992,7 +1315,7 @@ void DenseModel::Impl::pf_ffn_matmul(const DenseConfig& c, const QMat& g, const 
 bool DenseModel::Impl::mtp_block(const DenseConfig& c, int n, int pos0, bool want_logits, void* s) {
     const Mtp& M = mtp;
     const int E = c.n_embd;
-    quantize(cat, 2 * E, n, s);
+    quantize(cat, 2 * E, n, s, M.eh_proj.hr);
     gemv(M.eh_proj, x, n, s);                       // x = the block's input and its attention residual
     dense_rms_norm(x, M.attn_norm, xn, n, E, c.rms_eps, s);
     if (!want_logits && mtp_kv_only) {
@@ -1003,7 +1326,7 @@ bool DenseModel::Impl::mtp_block(const DenseConfig& c, int n, int pos0, bool wan
         // whole FFN are not run.  Measured 2026-11-11 (RTX 4090, Swift-1.5 27B IQ3_S, k8v4, draft 3): prompt read-in
         // +19 % at 2K and +29 % at 30K, greedy answers and draft cycles identical.  STRATA_DENSE_MTP_KV_ONLY=0 = the old path.
         const int HK = c.n_head_kv, D = c.head_dim;
-        quantize(xn, E, n, s);
+        quantize(xn, E, n, s, M.k.hr);
         gemv(M.k, kcur, n, s);
         gemv(M.v, vcur, n, s);
         rms_norm_weighted(kcur, M.k_norm, n * HK, D, c.rms_eps, s);
@@ -1018,7 +1341,7 @@ bool DenseModel::Impl::mtp_block(const DenseConfig& c, int n, int pos0, bool wan
     if (want_logits) {
         dense_rms_norm(x + (size_t) (n - 1) * E, M.head_norm, xn, 1, E, c.rms_eps, s);
         cudaMemcpyAsync(mtp_h, xn, (size_t) E * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) s);
-        quantize(xn, E, 1, s);
+        quantize(xn, E, 1, s, M.head.hr);
         gemv(draft_head.dev ? draft_head : M.head, mtp_logits, 1, s);
     }
     return true;
@@ -1046,6 +1369,7 @@ int DenseModel::n_taps() const { return impl_->n_taps; }
 const float* DenseModel::run_taps() const { return impl_->taps_run; }
 const float* DenseModel::ring_taps() const { return impl_->taps_ring; }
 const void* DenseModel::head_weights() const { return impl_->head.dev; }
+bool DenseModel::hadamard_folded() const { return impl_->hadamard(); }
 int DenseModel::head_type() const { return impl_->head.type; }
 int64_t DenseModel::head_rows() const { return impl_->head.n_out; }
 void DenseModel::set_embd_rows(const float* const* rows, int64_t n) {
@@ -1057,7 +1381,7 @@ bool DenseModel::embed_host(int32_t token, float* out, std::string& err) const {
     const Impl& I = *impl_;
     if (token < 0 || token >= cfg_.n_vocab) { err = "dense model: token id outside the vocabulary"; return false; }
     const uint8_t* row = I.embd.f.file->tensor_data(*I.embd.f.tensor) + (size_t) token * I.embd.row_bytes;
-    if (!dequant_row(I.embd.type, row, cfg_.n_embd, out)) { err = "dense model: embedding dequantization"; return false; }
+    if (!I.embd_row(I.embd.type, row, cfg_.n_embd, out)) { err = "dense model: embedding dequantization"; return false; }
     return true;
 }
 void* DenseModel::stream() const { return impl_->stream; }
@@ -1134,6 +1458,28 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
                 std::string why;
                 cfg_.plan = strata::core::dense_loop_plan(cfg_.n_layer, (int) ls, (int) le, (int) lc, why);
                 if (!why.empty()) { err = why; return false; }
+            }
+            {   // xolotl: --looped <adapter.gguf> (or XOLOTL_LOOPED) sets the plan [0,cs) + T x [cs,ce) + [ce,n)
+                std::string lp = opt.looped;
+                if (const char* e = std::getenv("XOLOTL_LOOPED"); lp.empty() && e && *e) lp = e;
+                if (!lp.empty()) {
+                    I.loop_file.reset(new strata::GgufFile(lp));
+                    const strata::MetaValue* ty = I.loop_file->get("adapter.type");
+                    const strata::MetaValue* la = I.loop_file->get("general.architecture");
+                    if (!ty || ty->s != "looped") { err = "dense model: " + lp + " is not a looped adapter GGUF"; return false; }
+                    if (!la || la->s != cfg_.arch) { err = "dense model: the looped adapter is for " + (la ? la->s : std::string("?")); return false; }
+                    auto u = [&](const char* k) { const strata::MetaValue* m = I.loop_file->get(k); return m ? (int) m->num() : 0; };
+                    I.loop_T = u("loop.passes"); I.loop_cs = u("loop.core_start"); I.loop_ce = u("loop.core_end");
+                    if (const strata::MetaValue* m = I.loop_file->get("loop.omega")) I.loop_omega = (float) m->num();
+                    if (const char* e = std::getenv("XOLOTL_LOOPED_OMEGA")) I.loop_omega = (float) std::atof(e);
+                    if (const strata::MetaValue* m = I.loop_file->get("loop.cd_ref")) I.loop_ref_first = m->s == "first";
+                    if (!cfg_.plan.empty()) { err = "dense model: --looped on a file that already loops"; return false; }
+                    std::string why;
+                    cfg_.plan = strata::core::dense_loop_plan(cfg_.n_layer, I.loop_cs, I.loop_ce, I.loop_T, why);
+                    if (!why.empty()) { err = why; return false; }
+                    std::fprintf(stderr, "xolotl-dense: looped adapter %s: core [%d, %d) x %d passes, LoopCD omega %.3f (%s)\n",
+                                 lp.c_str(), I.loop_cs, I.loop_ce, I.loop_T, I.loop_omega, I.loop_ref_first ? "first" : "prev");
+                }
             }
             std::string sched = opt.layer_schedule;   // XOLOTL_LAYER_SCHEDULE: the same, for --check / --selftest runs
             if (const char* e = std::getenv("XOLOTL_LAYER_SCHEDULE"); sched.empty() && e && *e) sched = e;
@@ -1252,6 +1598,118 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
             if (std::sscanf(e, "%lld:%lld", &a0, &b0) == 2) { I.dbg_from = a0; I.dbg_to = b0; }
         }
 
+        // ---- 2b. prism.hadamard (Ternary Bonsai): weights folded with a signed block Walsh-Hadamard (llama.cpp
+        // load_hparams_hadamard).  W*x = W_f*(H*(D*x)): every folded weight reads its input through dense_hadamard_rows,
+        // and a latent token_embd row is restored as D*(H*row).
+        if (const strata::MetaValue* hv = g0.get("prism.hadamard.version")) {
+            const strata::MetaValue* tied = g0.get("prism.hadamard.tied_output");
+            if (hv->u != 1 || (tied && tied->u)) {
+                err = "dense model: prism.hadamard version " + std::to_string(hv->u) + (tied && tied->u ? " (tied output)" : "") +
+                      " is not supported (version 1, untied, is)";
+                return false;
+            }
+            auto str = [&](const char* k) { const strata::MetaValue* m = g0.get(k); return m ? m->s : std::string(); };
+            const strata::MetaValue* bs = g0.get("prism.hadamard.block_size");
+            const int B = bs ? (int) bs->u : 0;
+            if (B < 32 || B > 1024 || (B & (B - 1))) { err = "dense model: prism.hadamard.block_size " + std::to_string(B) + " (32..1024, a power of two)"; return false; }
+            if (str("prism.hadamard.transform") != "normalized-sylvester-walsh-hadamard" || str("prism.hadamard.axis") != "input-last-dimension") {
+                err = "dense model: unsupported prism.hadamard transform/axis";
+                return false;
+            }
+            const std::string mode = str("prism.hadamard.sign_mode");
+            if (mode == "explicit") {
+                const strata::MetaValue* w = g0.get("prism.hadamard.sign_widths");
+                const strata::MetaValue* vals = g0.get("prism.hadamard.sign_values");
+                if (!w || !vals || w->items.empty()) { err = "dense model: prism.hadamard explicit signs missing"; return false; }
+                size_t off = 0;
+                for (const auto& wi : w->items) {
+                    const int width = (int) (int64_t) wi.u;
+                    if (width <= 0 || width % B || off + (size_t) width > vals->items.size() || I.hd_signs.count(width)) {
+                        err = "dense model: bad prism.hadamard sign width " + std::to_string(width);
+                        return false;
+                    }
+                    auto& vec = I.hd_signs[width];
+                    vec.resize((size_t) width);
+                    for (int i = 0; i < width; ++i) {
+                        const int64_t sv = (int64_t) vals->items[off + (size_t) i].u;
+                        if (sv != 1 && sv != -1) { err = "dense model: prism.hadamard sign values must be +/-1"; return false; }
+                        vec[(size_t) i] = (float) sv;
+                    }
+                    off += (size_t) width;
+                }
+                if (off != vals->items.size()) { err = "dense model: prism.hadamard.sign_values length mismatch"; return false; }
+                for (const auto& [width, vec] : I.hd_signs) {
+                    float* d = nullptr;
+                    if (!I.alloc(&d, (uint64_t) width * 4, err, "prism.hadamard signs")) return false;
+                    if (cudaMemcpy(d, vec.data(), (size_t) width * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dense model: sign upload"; return false; }
+                    I.hd_signs_dev[width] = d;
+                }
+            } else if (mode != "identity") {
+                err = "dense model: unsupported prism.hadamard.sign_mode " + mode;
+                return false;
+            }
+            const strata::MetaValue* names = g0.get("prism.hadamard.weight_names");
+            if (!names || names->items.empty()) { err = "dense model: prism.hadamard.weight_names is empty"; return false; }
+            for (const auto& n : names->items) I.hd_weights[n.s] = B;
+            if (const strata::MetaValue* inv = g0.get("prism.hadamard.inverse_weight_names"))
+                for (const auto& n : inv->items) {
+                    if (n.s != "token_embd.weight") { err = "dense model: prism.hadamard inverse table " + n.s + " is not supported"; return false; }
+                    I.hd_inv_block = B;
+                }
+            const strata::MetaValue* gg = g0.get("prism.hadamard.gdn_v_grouped");
+            I.hd_v_grouped = gg && gg->u;
+            I.hd_v_heads = cfg_.ssm_v_heads;
+            I.hd_k_heads = cfg_.ssm_k_heads;
+            if (I.hd_inv_block && with_mtp && I.find(mp + "nextn.embed_tokens.weight")) {
+                err = "dense model: prism.hadamard with an MTP embedding table of its own is not supported";
+                return false;
+            }
+            if (cfg_.has_hc() || cfg_.has_mhc()) { err = "dense model: prism.hadamard on a hyper-connection file is not supported"; return false; }
+            std::fprintf(stderr, "xolotl-dense: prism.hadamard v1: %zu folded weights, block %d, %zu sign vectors%s%s\n",
+                         I.hd_weights.size(), B, I.hd_signs.size(), I.hd_inv_block ? ", latent token_embd" : "",
+                         I.hd_v_grouped ? ", GDN v-grouped" : "");
+        }
+
+        // ---- 2c. LoRA adapters (llama.cpp adapter GGUFs), applied on the projections' outputs at run time
+        {
+            std::vector<DenseOptions::LoraSpec> specs;
+            if (!opt.lora.empty()) specs.push_back({opt.lora, opt.lora_scale});
+            else if (const char* e = std::getenv("STRATA_DENSE_LORA")) {
+                const char* sc = std::getenv("STRATA_DENSE_LORA_SCALE");
+                specs.push_back({e, sc ? (float) std::atof(sc) : opt.lora_scale});
+            }
+            for (const auto& m : opt.more_loras) specs.push_back(m);
+            // STRATA_DENSE_LORA_MORE="a.gguf@1.25,b.gguf": more adapters for the test modes (--logits, --wsp-capture)
+            if (const char* e = std::getenv("STRATA_DENSE_LORA_MORE")) {
+                std::string v = e;
+                for (size_t p0 = 0; p0 < v.size();) {
+                    size_t p1 = v.find(',', p0);
+                    if (p1 == std::string::npos) p1 = v.size();
+                    std::string item = v.substr(p0, p1 - p0);
+                    float sc = 1.0f;
+                    if (const size_t at = item.rfind('@'); at != std::string::npos) { sc = (float) std::atof(item.c_str() + at + 1); item.resize(at); }
+                    if (!item.empty()) specs.push_back({item, sc});
+                    p0 = p1 + 1;
+                }
+            }
+            for (const auto& sp : specs) {
+                if (sp.path.empty()) continue;
+                Impl::Adapter ad;
+                ad.path = sp.path;
+                ad.file.reset(new strata::GgufFile(sp.path));
+                const strata::MetaValue* ty = ad.file->get("adapter.type");
+                const strata::MetaValue* la = ad.file->get("general.architecture");
+                if (!ty || ty->s != "lora") { err = "dense model: " + sp.path + " is not a LoRA adapter GGUF"; return false; }
+                if (!la || la->s != cfg_.arch) { err = "dense model: the LoRA " + sp.path + " is for " + (la ? la->s : std::string("?")) + ", the model is " + cfg_.arch; return false; }
+                const strata::MetaValue* al = ad.file->get("adapter.lora_alpha");
+                ad.alpha = al ? (float) al->num() : 0.0f;
+                ad.scale = sp.scale;
+                std::fprintf(stderr, "xolotl-dense: LoRA %s, scale %.3f, alpha %.3f, %zu tensors\n", sp.path.c_str(), ad.scale,
+                             ad.alpha, ad.file->tensors().size());
+                I.adapters.push_back(std::move(ad));
+            }
+        }
+
         // ---- 3. the embedding tables stay in the (mapped) file; a row is dequantized per token
         if (!I.setup_embd(I.embd, tok, E, err)) return false;
         I.embd_mtp = I.embd;
@@ -1296,15 +1754,24 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
                 (uint64_t) (NC + DenseModel::kTapRing) * opt.taps.size() * (uint64_t) cfg_.n_embd * 4;
             // the decode attention's partials: one region per column of a window (the extra NC - 1, ~19 MB each at 200K)
             const uint64_t scratch_extra = (uint64_t) (NC - 1) * dense_attn_scratch_bytes(cfg_.n_head, cfg_.head_dim, (int) max_context);
-            // the prompt prefill's scratch for a 512-token chunk (allocated lazily at the first prompt, so it has to be
-            // kept out of the weights' budget or a full card fails on its first request; see size_scratch below)
+            // the prompt prefill's scratch for the chunk the caller will ask for (allocated lazily at the first prompt,
+            // so it has to be kept out of the weights' budget or a full card fails on its first request; see
+            // size_scratch below).  Sized from opt.prompt_chunk, clamped exactly as prefill_setup() clamps it, so a
+            // bigger --prompt-chunk reserves more up front instead of over-committing the weights.
+            for (const auto& kv : I.index) {   // PTQ1_0: the prompt path expands one matrix at a time to Q2_0
+                const strata::TensorInfo& t = *kv.second.tensor;
+                if (t.type == 143 && t.shape.size() == 2 && kv.first.compare(0, 4, "blk.") == 0)   // layers only: the head never goes through pf_gemv
+                    I.ptq1_q2_bytes = std::max<uint64_t>(I.ptq1_q2_bytes, (uint64_t) t.shape[0] * t.shape[1] / 64 * 18);
+            }
             const uint64_t pf_reserve = [&]() -> uint64_t {
                 const uint64_t per_tok = 4ull * (3ull * E + 2ull * C + 3ull * cfg_.ssm_v_heads + 2ull * V + 2ull * H * 2 * D +
                                                  3ull * H * D + 2ull * HK * D + 3ull * cfg_.n_ff + std::max(H, HK)) + 4 +
                                          2ull * std::max({E, V, cfg_.n_ff, H * D});   // + the q8_1 copy of the widest input
                 const uint64_t MSu = (uint64_t) std::max(0, cfg_.mhc_streams);
                 const uint64_t mhc_tok = cfg_.has_mhc() ? 4ull * (MSu * E + E + 2 * MSu + MSu * MSu) : 0;   // P.mhc_*
-                return 512ull * (per_tok + mhc_tok) + (16ull << 20);
+                const int64_t req = opt.prompt_chunk > 0 ? opt.prompt_chunk : kPrefillDefaultCols;
+                const int64_t chunk = std::max<int64_t>(NC, std::min<int64_t>(req, kPrefillMaxCols));
+                return (uint64_t) chunk * (per_tok + mhc_tok) + (16ull << 20) + I.ptq1_q2_bytes;
             }();
             auto reserved_for = [&](bool mtp) {
                 return pf_reserve + (uint64_t) n_attn * kv_per_layer + (mtp ? kv_full_layer : 0) +
@@ -1597,6 +2064,7 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
                 I.allocations.push_back(dev);
                 total += rows.size();
                 I.draft_head = QMat{dev, src.type, E, n};
+                I.draft_head.hr = src.hr;
                 I.draft_ids = opt.draft_vocab;
                 I.draft_base = n;
                 I.draft_cap = cap;
@@ -1615,8 +2083,117 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
                          "on every token - a shorter --context or a smaller quant puts more on the GPU\n",
                          I.host_tensors, I.host_bytes / 1073741824.0, total / 1073741824.0);
 
+        // prism.hadamard: every folded weight must have been uploaded (an MTP-only one may stay unused without --mtp),
+        // and the projections that share one quantized input must agree on its transform
+        if (I.hadamard()) {
+            for (const auto& [name, blk] : I.hd_weights)
+                if (!I.hd_used.count(name) && !(name.rfind(mp, 0) == 0 && !with_mtp)) {
+                    err = "dense model: prism.hadamard lists " + name + ", which this engine does not read through a transformed matmul";
+                    return false;
+                }
+            for (const Layer& L : I.layers) {
+                const bool ok_grp = L.attn ? (L.q.hr == L.k.hr && L.k.hr == L.v.hr) : (L.qkv.hr == L.z.hr && (!L.ab_quant || L.alpha_q.hr == L.beta_q.hr));
+                if (!ok_grp || L.ffn_gate.hr != L.ffn_up.hr) { err = "dense model: prism.hadamard folds only part of a projection group"; return false; }
+            }
+            if (with_mtp && (I.mtp.q.hr != I.mtp.k.hr || I.mtp.k.hr != I.mtp.v.hr || I.mtp.ffn_gate.hr != I.mtp.ffn_up.hr)) {
+                err = "dense model: prism.hadamard folds only part of the MTP block's projection group";
+                return false;
+            }
+        }
+
+        if (I.loop_file) {
+            try {
+                const int E = cfg_.n_embd, VH = cfg_.ssm_v_heads, NCORE = I.loop_ce - I.loop_cs;
+                I.lp_E = E;
+                I.loop_R = (int) I.loop_find("loop.ws.entry_b")->shape[0];   // numpy [E, R] -> ne {R, E}
+                I.ws_norm_s = I.loop_tensor("loop.ws.norm_s", E);
+                I.ws_norm_a = I.loop_tensor("loop.ws.norm_a", E);
+                I.ws_ea = I.loop_tensor("loop.ws.entry_a", (uint64_t) I.loop_R * 2 * E);
+                I.ws_eb = I.loop_tensor("loop.ws.entry_b", (uint64_t) E * I.loop_R);
+                I.ws_tg.assign((size_t) I.loop_T, nullptr);
+                I.ws_gm.assign((size_t) I.loop_T, nullptr);
+                for (int p = 1; p < I.loop_T; ++p) {
+                    I.ws_tg[(size_t) p] = I.loop_tensor("loop.ws.p" + std::to_string(p) + ".tg", E);
+                    I.ws_gm[(size_t) p] = I.loop_tensor("loop.ws.p" + std::to_string(p) + ".gm", E);
+                }
+                I.loop_mix.resize((size_t) NCORE);
+                for (int i = 0; i < NCORE; ++i) {
+                    auto& m = I.loop_mix[(size_t) i];
+                    const std::string mp = "loop.mix." + std::to_string(i) + ".";
+                    m.norm = I.loop_tensor(mp + "norm", E);
+                    m.a = I.loop_tensor(mp + "mix_a", (uint64_t) I.loop_R * E);
+                    m.b = I.loop_tensor(mp + "mix_b", (uint64_t) E * I.loop_R);
+                    m.g.assign((size_t) I.loop_T, nullptr);
+                    m.dk.assign((size_t) I.loop_T, nullptr);
+                    for (int p = 1; p < I.loop_T; ++p) {
+                        m.g[(size_t) p] = I.loop_tensor(mp + "p" + std::to_string(p) + ".g", E);
+                        m.dk[(size_t) p] = I.loop_tensor(mp + "p" + std::to_string(p) + ".dk", E);
+                    }
+                }
+                I.loop_slots.assign((size_t) cfg_.n_slot(), Impl::LoopSlot{});
+                std::vector<int> seen((size_t) cfg_.n_layer, 0);
+                size_t attached = 0;
+                for (int si = 0; si < cfg_.n_slot(); ++si) {
+                    const int l = cfg_.phys(si);
+                    const int occ = seen[(size_t) l]++;
+                    Layer& L = I.layers[(size_t) si];
+                    std::string tag;
+                    if (l >= I.loop_cs && l < I.loop_ce) {
+                        I.loop_slots[(size_t) si] = {occ, l - I.loop_cs};
+                        if (occ == 0) continue;                       // pass 0 = the stock model
+                        tag = "p" + std::to_string(occ);
+                    } else if (l >= I.loop_ce) tag = "coda";
+                    else continue;
+                    const std::string p = "blk." + std::to_string(l) + ".";
+                    if (!I.loop_find(p + "ffn_up.weight.lora_a")) continue;   // coda layers past the adapted ones
+                    const bool has_coda = !I.loop_find(p + "ffn_up.weight." + tag + ".lora_b") ? false : true;
+                    if (!has_coda) throw std::runtime_error("looped: no " + p + "ffn_up.weight." + tag + ".lora_b");
+                    I.loop_attach(L.ffn_up, p + "ffn_up.weight", tag);
+                    I.loop_attach(L.ffn_down, p + "ffn_down.weight", tag);
+                    if (L.attn) {
+                        I.loop_attach(L.q, p + "attn_q.weight", tag);
+                        I.loop_attach(L.k, p + "attn_k.weight", tag);
+                        I.loop_attach(L.v, p + "attn_v.weight", tag);
+                        I.loop_attach(L.o, p + "attn_output.weight", tag);
+                    } else {
+                        I.loop_attach(L.qkv, p + "attn_qkv.weight", tag);
+                        I.loop_attach(L.ssm_out, p + "ssm_out.weight", tag);
+                        if (L.ab_quant) throw std::runtime_error("looped: quantized ssm_alpha/ssm_beta are not wired");
+                        L.alpha_w = I.loop_fold(L.alpha_w, VH, E, p + "ssm_alpha.weight", tag);
+                        L.beta_w = I.loop_fold(L.beta_w, VH, E, p + "ssm_beta.weight", tag);
+                    }
+                    ++attached;
+                }
+                I.loop_ensure(NC, I.stream);
+                std::fprintf(stderr, "xolotl-dense: looped: %d executions, adapter on %zu layer executions, %zu LoRA sites, rank %d\n",
+                             cfg_.n_slot(), attached, I.loop_loras.size(), I.loop_R);
+            } catch (const std::exception& e) {
+                err = std::string("dense model: ") + e.what();
+                return false;
+            }
+        }
+
+        for (const auto& ad : I.adapters) {
+            size_t sites = 0;
+            for (const auto& t : ad.file->tensors()) {
+                if (!t.name.ends_with(".lora_a")) continue;
+                const std::string w = t.name.substr(0, t.name.size() - 7);
+                if (!ad.used.count(w) && !(w.rfind(mp, 0) == 0 && !with_mtp)) {
+                    err = "dense model: the LoRA " + ad.path + " adapts " + w + ", which this engine does not load as a projection";
+                    return false;
+                }
+                ++sites;
+            }
+            std::fprintf(stderr, "xolotl-dense: LoRA on %zu projections (%zu in the adapter %s)\n", ad.used.size(), sites,
+                         ad.path.c_str());
+        }
+        if (I.adapters.size() > 1)
+            std::fprintf(stderr, "xolotl-dense: %zu LoRA adapters stacked, %zu projections adapted\n", I.adapters.size(),
+                         I.lora_used.size());
+
         // ---- 8. activations and scratch (NC columns each)
         const int max_in = std::max({2 * E, cfg_.n_ff, V, H * D});
+        if (I.hadamard() && !I.alloc(&I.hbuf, (uint64_t) NC * max_in * 4, err, "hadamard scratch")) return false;
         const uint64_t f = 4, K = NC;
         bool ok = I.alloc(&I.q8_1, native_q8_1_bytes(max_in, NC), err, "q8_1 scratch") &&
                   I.alloc(&I.q8_il, native_q8_1_il_bytes(max_in, NC), err, "q8_1 interleaved scratch") &&
@@ -1824,6 +2401,7 @@ bool DenseModel::run(const int32_t* tokens, int n, Logits lg, bool keep_hidden, 
             Layer& L = I.layers[(size_t) l];
             const int pl = cfg_.phys(l);
             const bool mhc = L.mhc_attn_w != nullptr;
+            if (I.loop_T) I.loop_pre(l, I.x, n, s);
             if (mhc) {
                 // the reference's MHCDecoderLayer: the first layer of the block expands x into the streams, the router
                 // reads one branch out of them, the layer's own norm and mixer run on it, and the write mixes the
@@ -1863,6 +2441,7 @@ bool DenseModel::run(const int32_t* tokens, int n, Logits lg, bool keep_hidden, 
             if (I.n_taps && I.tap_slot[(size_t) l] >= 0)   // this layer's output rows for the drafter
                 cudaMemcpy2DAsync(I.taps_run + (size_t) I.tap_slot[(size_t) l] * E, (size_t) I.n_taps * E * 4, I.x, (size_t) E * 4,
                                   (size_t) E * 4, (size_t) n, cudaMemcpyDeviceToDevice, (cudaStream_t) s);
+            if (I.loop_T) I.loop_post(l, I.x, n, s);
             if (dbg) trace_vec("x", pos0, l, L.attn ? "attn" : "gdn", I.x, n * E, s);
         }
         pos_ += n;
@@ -1880,10 +2459,10 @@ bool DenseModel::run(const int32_t* tokens, int n, Logits lg, bool keep_hidden, 
                 dense_rms_norm(I.x, I.output_norm, I.hid, n, E, cfg_.rms_eps, s);     // h_nextn: the post-norm hidden
             }
             if (lg == Logits::Last) {
-                I.quantize(I.hid + (size_t) (n - 1) * E, E, 1, s);
+                I.quantize(I.hid + (size_t) (n - 1) * E, E, 1, s, I.head.hr);
                 I.gemv(I.head, I.logits, 1, s);
             } else if (lg == Logits::All) {
-                I.quantize(I.hid, E, n, s);
+                I.quantize(I.hid, E, n, s, I.head.hr);
                 I.gemv(I.head, I.logits, n, s);
             }
             if (dbg && lg != Logits::None) trace_logits(pos0 + n - 1, I.logits, cfg_.n_vocab, s);
@@ -1939,7 +2518,7 @@ bool DenseModel::prefill_setup(int64_t chunk, std::string& err) {
     // Every projection the prompt path runs has to be a type MMQ covers; if one is not, the caller feeds the prompt
     // through run() and loses nothing.
     auto mat_ok = [&](const QMat& w, const char* what) {
-        if (w.dev && !strata::prefill::mmq::supported(w.type)) {
+        if (w.dev && !strata::prefill::mmq::supported(w.type == 143 ? 42 : w.type)) {   // PTQ1_0: via Q2_0
             err = std::string("dense model: prefill cannot multiply ") + what + " of GGUF type " +
                   std::to_string(w.type) + "; feed the prompt with run() instead";
             return false;
@@ -1997,6 +2576,8 @@ bool DenseModel::prefill_setup(int64_t chunk, std::string& err) {
               pf_alloc((void**) &P.ffn_g, T * cfg_.n_ff * f, "ffn_g") &&
               pf_alloc((void**) &P.ffn_u, T * cfg_.n_ff * f, "ffn_u") &&
               pf_alloc((void**) &P.ffn_h, T * cfg_.n_ff * f, "ffn_h") &&
+              (!I.hadamard() || pf_alloc((void**) &P.hbuf, T * max_in * f, "hadamard scratch")) &&
+              (I.ptq1_q2_bytes == 0 || pf_alloc(&P.q2, I.ptq1_q2_bytes, "PTQ1_0 -> Q2_0 matrix")) &&
               pf_alloc((void**) &P.xq, strata::prefill::mmq::q8_bytes(t, max_in), "q8_1") &&
               pf_alloc((void**) &P.ids, T * 4, "row ids") && pf_alloc((void**) &P.bounds, 2 * 4, "group bounds") &&
               pf_alloc((void**) &P.pos_dev, T * (uint64_t) std::max(H, HK) * 4, "positions");
@@ -2058,6 +2639,58 @@ bool DenseModel::prefill_setup(int64_t chunk, std::string& err) {
 #endif
 }
 
+bool DenseModel::wsp_set(const int8_t* cat, int64_t n, std::string& err) {
+    Impl& I = *impl_;
+    const int E = cfg_.n_embd, S = cfg_.n_slot(), F = cfg_.n_ff;
+    if (!I.wsp_res_think) {
+        const size_t bytes[4] = {(size_t) S * E * 4, (size_t) S * E * 4, (size_t) S * F * 4, (size_t) S * 4};
+        float** dst[4] = {&I.wsp_res_think, &I.wsp_res_pre, &I.wsp_ffn_in, &I.wsp_ffn_norm};
+        for (int k = 0; k < 4; ++k) {
+            if (cudaMalloc(dst[k], bytes[k]) != cudaSuccess) { err = "wsp: no VRAM for the accumulators"; return false; }
+            cudaMemset(*dst[k], 0, bytes[k]);
+        }
+    }
+    if (n > I.wsp_cap) {
+        if (I.wsp_think) { cudaFree(I.wsp_think); cudaFree(I.wsp_pre); }
+        if (cudaMalloc(&I.wsp_think, n * 4) != cudaSuccess || cudaMalloc(&I.wsp_pre, n * 4) != cudaSuccess) { err = "wsp: no VRAM for the masks"; return false; }
+        I.wsp_cap = n;
+    }
+    std::vector<float> th((size_t) n), pr((size_t) n);
+    for (int64_t k = 0; k < n; ++k) {
+        th[(size_t) k] = cat[k] >= 1 ? 1.0f : 0.0f;
+        pr[(size_t) k] = cat[k] == 2 ? 1.0f : 0.0f;
+        I.wsp_n_think += th[(size_t) k];
+        I.wsp_n_pre += pr[(size_t) k];
+    }
+    cudaMemcpy(I.wsp_think, th.data(), n * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(I.wsp_pre, pr.data(), n * 4, cudaMemcpyHostToDevice);
+    return true;
+}
+
+bool DenseModel::wsp_dump(const std::string& path, std::string& err) {
+    Impl& I = *impl_;
+    if (!I.wsp_res_think) { err = "wsp: nothing captured"; return false; }
+    cudaDeviceSynchronize();
+    const int E = cfg_.n_embd, S = cfg_.n_slot(), F = cfg_.n_ff;
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) { err = "wsp: cannot write " + path; return false; }
+    const int32_t hdr[4] = {S, E, F, 1};
+    const double cnt[2] = {I.wsp_n_think, I.wsp_n_pre};
+    std::fwrite(hdr, 4, 4, f);
+    std::fwrite(cnt, 8, 2, f);
+    const size_t n[4] = {(size_t) S * E, (size_t) S * E, (size_t) S * F, (size_t) S};
+    float* src[4] = {I.wsp_res_think, I.wsp_res_pre, I.wsp_ffn_in, I.wsp_ffn_norm};
+    for (int k = 0; k < 4; ++k) {
+        std::vector<float> h(n[k]);
+        cudaMemcpy(h.data(), src[k], n[k] * 4, cudaMemcpyDeviceToHost);
+        std::fwrite(h.data(), 4, n[k], f);
+        cudaMemset(src[k], 0, n[k] * 4);
+    }
+    std::fclose(f);
+    I.wsp_n_think = I.wsp_n_pre = 0;
+    return true;
+}
+
 bool DenseModel::prefill(const int32_t* tokens, int64_t n, Logits lg, std::string& err) {
 #ifdef STRATA_DENSE_MMQ
     Impl& I = *impl_;
@@ -2089,6 +2722,9 @@ bool DenseModel::prefill(const int32_t* tokens, int64_t n, Logits lg, std::strin
                 const int pl = cfg_.phys(l);
                 const bool mhc = L.mhc_attn_w != nullptr;
                 const int MS = cfg_.mhc_streams, Tn = (int) T;
+                if (I.loop_T) I.loop_pre(l, P.x, Tn, s);
+                I.wsp_l = I.wsp_on() ? l : -1;
+                I.wsp_off = i;
                 if (mhc) {   // run()'s mHC sequence over the chunk's T columns (the kernels are per column)
                     if (pl == cfg_.mhc_start) dense_mhc_enter(P.x, P.mhc_R, MS, E, Tn, s);
                     dense_mhc_read(P.mhc_R, L.mhc_attn_w, L.mhc_attn_b, MS, E, cfg_.mhc_iters, cfg_.mhc_fixed_identity,
@@ -2108,6 +2744,12 @@ bool DenseModel::prefill(const int32_t* tokens, int64_t n, Logits lg, std::strin
                 } else {
                     add_inplace(P.x, P.mix, T * E, s);
                     I.pf_ffn_block(cfg_, L.ffn_gate, L.ffn_up, L.ffn_down, L.post_norm, T, s);
+                }
+                if (I.loop_T) I.loop_post(l, P.x, Tn, s);
+                if (I.wsp_on()) {
+                    strata::kernels::wsp_colsum(P.x, E, I.wsp_think + i, Tn, I.wsp_res_think + (size_t) l * E, s);
+                    strata::kernels::wsp_colsum(P.x, E, I.wsp_pre + i, Tn, I.wsp_res_pre + (size_t) l * E, s);
+                    I.wsp_l = -1;
                 }
                 if (I.n_taps && I.tap_slot[(size_t) l] >= 0) {   // the drafter's rows: the chunk's last kTapRing, at position % ring
                     const int64_t R = DenseModel::kTapRing;
@@ -2140,7 +2782,7 @@ bool DenseModel::prefill(const int32_t* tokens, int64_t n, Logits lg, std::strin
         snap_cols_ = 0;
         if (lg == Logits::Last) {                       // the head runs once, over the last chunk's last row
             dense_rms_norm(P.x + (size_t) (last_rows - 1) * E, I.output_norm, I.xn, 1, E, cfg_.rms_eps, s);
-            I.quantize(I.xn, E, 1, s);
+            I.quantize(I.xn, E, 1, s, I.head.hr);
             I.gemv(I.head, I.logits, 1, s);
         }
         if (I.prof.on) I.prof.finish(s, (int) std::min<int64_t>(n, INT_MAX));

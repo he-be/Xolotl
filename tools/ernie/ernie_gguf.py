@@ -53,7 +53,7 @@ import v41_formats as Q  # noqa: E402  (the public Q8_0 encoder)
 
 GGUF_MAGIC = 0x46554747
 ALIGN = 32
-BLOCK = {"F32": (1, 4), "F16": (1, 2), "Q8_0": (32, 34), "MXFP4": (32, 17)}
+BLOCK = {"F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q8_0": (32, 34), "MXFP4": (32, 17)}
 TYPE_ID = {"F32": 0, "F16": 1, "Q8_0": 8, "MXFP4": 39, "BF16": 30}
 META_ID = {"u8": 0, "i8": 1, "u16": 2, "i16": 3, "u32": 4, "i32": 5, "f32": 6, "bool": 7, "string": 8,
            "array": 9, "u64": 10, "i64": 11, "f64": 12}
@@ -303,11 +303,22 @@ def encode_mxfp4(W):
     return out.reshape(R, -1)
 
 
+def encode_bf16(W):
+    """f32 -> bf16, round to nearest, ties to even; inf/NaN keep their payload (a plain shift, no rounding bias)."""
+    u = np.ascontiguousarray(np.asarray(W, np.float32)).view(np.uint32)
+    r = (u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)
+    inf_nan = (u & np.uint32(0x7F800000)) == np.uint32(0x7F800000)
+    r = np.where(inf_nan, u >> np.uint32(16), r)
+    return np.ascontiguousarray(r.astype(np.uint16)).tobytes()
+
+
 def encode(W, gtype):
     if gtype == "F32":
         return np.ascontiguousarray(W, "<f4").tobytes()
     if gtype == "F16":
         return np.ascontiguousarray(W, "<f2").tobytes()
+    if gtype == "BF16":
+        return encode_bf16(W)
     if gtype == "Q8_0":
         return Q.encode_q8_0(np.asarray(W, np.float32)).tobytes()
     if gtype == "MXFP4":
@@ -317,7 +328,7 @@ def encode(W, gtype):
 
 def row_chunks(rows, dim0, gtype, chunk_rows=None):
     """Chunk size that stays well under 128 MB for the widest tensor (rows are dim0 long)."""
-    if gtype in ("F32", "F16"):
+    if gtype in ("F32", "F16", "BF16"):
         per = dim0 * BLOCK[gtype][1]
     else:
         per = dim0 // BLOCK[gtype][0] * BLOCK[gtype][1]
@@ -327,7 +338,7 @@ def row_chunks(rows, dim0, gtype, chunk_rows=None):
 
 def nbytes_for(shape, gtype):
     total = int(np.prod(shape))
-    if gtype in ("F32", "F16"):
+    if gtype in ("F32", "F16", "BF16"):
         return total * BLOCK[gtype][1]
     if total % BLOCK[gtype][0]:
         raise ValueError(f"shape {shape} is not a whole number of {gtype} blocks")
@@ -1195,6 +1206,13 @@ def plan_dspark(cfg, opts, meta_src):
         pl.small([markov_w1], "dspark.markov_head.embed.weight", [rank, V], "Q8_0", lambda a: a[0].T.copy())
     if markov_w2:
         pl.small([markov_w2], "dspark.markov_head.head.weight", [rank, V], "Q8_0")   # stored [V, 256] = the Linear layout already (26 Nov: the .T scrambled it)
+    # the block's noise token embeds to a ~3e-5-norm row that the stage norms rescale into a learned direction; a
+    # quantized trunk token_embd decodes it to zeros (29 Nov: the cause of the poor DSpark acceptance), so the
+    # sidecar carries the exact row and the engine prefers it
+    noise = int(cfg.get("dspark_noise_token_id", 1024))
+    if "model.embed_tokens.weight" in store.index and not pl.check_only:
+        row = store.f32("model.embed_tokens.weight", noise, noise + 1).reshape(-1).astype(np.float32)
+        pl._add(Out("dspark.noise_embd.weight", [D], "F32", lambda r=row: iter((r.tobytes(),)), None))
     conf = src_name([pre + "confidence_head.projection.weight", pre + "confidence_head.proj.weight"])
     if conf:
         pl.small([conf], "dspark.confidence_head.proj.weight", [D + rank, 1], "F32")

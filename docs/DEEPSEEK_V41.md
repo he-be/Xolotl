@@ -15,6 +15,108 @@ DeepSeek-V4.1 and V4-Flash engines built on <a href="https://github.com/Niko1221
 
 > **To check (2026-10-31): row-interleaved CPU expert kernels.** The CPU expert tier is where V4.1's decode comes from when experts spill off the card, and its 1-token path is still ggml's per-row dot. Check each expert class (PTQ1_0, Q2_K/Q2_0, Q4_0/Q6_K/Q8_0) for a row-interleaved kernel. See [CPU_EXPERT_TILING.md](CPU_EXPERT_TILING.md).
 
+## Latest (2026-12-15): DeepSeek-V4.1-Flash-1214
+
+[deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) runs on this engine.
+Checked against its own reference code (`inference/`, `encoding/`):
+
+- **Same model shape.** `config.json` is identical to 1017 (40 layers x 384 experts, the same kv / index / candidate
+  source layers, compress ratios and Engram layers); tensor names and the weight format are unchanged (dense FP8 32x32
+  blocks with ue8m0 scales, routed experts FP4 e2m1 + ue8m0).  The 763B on the model page counts the two Engram shards
+  (47-48, ~203 GB); the rest is ~308 GB, as for 1017.  `v41_gguf` converts it with no changes.
+- **Attention output rounding (new in 1214).**  `model.py` now rounds `o` to FP8 (`act_quant`, 32-blocks, ue8m0) before the
+  grouped `wo_a` einsum, in the main attention and in the DSpark block.  The engine does the same when the GGUF has
+  `deepseek41.attention.output_fp8 = 1` (`v41_gguf_meta` writes it when the checkpoint's `inference/model.py` contains it;
+  `V41_O_FP8=0/1` overrides), or with `--o-fp8` / `STRATA_O_FP8=1` (`STRATA_O_FP8=0` forces it off).  It is the same
+  rounding the engine already applies to the window KV, and only with act_quant (the default).  1017 files have no key
+  and are unchanged.
+- **Indexer keys.**  1214's `Indexer` publishes the shared index keys from every owner layer on every step (1017 only when
+  a compression group completed).  The engine already reads each layer's keys from its latest kv-source layer, so there
+  is nothing to change.
+- **Prompt format.**  `encoding.py` produces byte-identical prompt text to 1017 on all of DeepSeek's fixtures (chat and
+  thinking); new is `tokenize_prompt`, which keeps template control tokens as single ids while the same strings inside
+  user or tool text are tokenized as text.
+
+**Coming: DeepSeek-V4.1-Flash-1214 XQ-EXL3** - the 1017 XQ-EXL3 recipe redone on 1214 from the untouched parent
+(1214's experts all moved vs 1017, ~1/4 of their FP4 codes; the router ~7 %, so calibration and allocation are redone),
+plus EXL3 dense projections and a run-time uncensor adapter.  Target: the weekend of 19-20 Dec 2026 (AEDT).
+
+Status: built and checked on the 1017 file (the switch is off by default and changes nothing there; forced on, the
+attention output is rounded as intended).  The parity gate against DeepSeek's 1214 reference on the 1214 weights runs once
+the download is complete; numbers go here.
+
+## Latest (2026-12-13): XQ-EXL3 - trellis experts, ~30 tok/s decode on a 4090 + 3060
+
+**XQ-EXL3** is the DeepSeek-V4.1-Flash-1017 XQ build with 13,347 of its routed experts re-encoded as EXL3 trellis tensors
+(exllamav3's format, mixed per-expert K 1.5-3, mul1 codebook; the MXFP4 and the rest stay native): 136 GiB instead of v4's
+163 GB, at v4 quality (1017 API set, 238 cases / 20,376 positions, packed scoring, one card: NLL 0.7123 vs 0.7182, top-1
+81.93 % vs 82.17 %, KL to v4 0.085, top-1 agreement 91.8 %).
+
+- **Files:** `V41-XQ-EXL3-1017.gguf` (37.4 GiB: dense, native experts, the EXL3 experts as type-254 stubs) + the sidecar
+  directory `V41-XQ-EXL3-1017.exl3/` (`experts.exl3` 99 GiB + `exl3_experts.txt`).  Keep the directory next to the GGUF with
+  that name: the engine finds it as `<stem>.exl3` (no `STRATA_EXL3` needed).  Hugging Face:
+  **IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-EXL3-Uncensored** (byte-range parts + `reassemble.sh`; upload in progress).
+- **Run it** exactly like the XQ file (same flags, same Engram / rank / DSpark sidecars); `--remote-device 1` puts the
+  overflow experts on a second card.  Nothing else to set: on a file with EXL3 experts the engine turns on the paths below.
+- **What makes it fast (13 Dec, engine changes):**
+
+  | XQ-EXL3, RTX 4090 + 3060, short-prompt decode | engine tok/s | ms / pass |
+  |---|---|---|
+  | before | 13-16 | 100-150 |
+  | EXL3 misses always cross PCIe in the multi-token tier path (S4c) | 26.0-26.3 | 56-58 |
+  | + PCIe copies on their own stream (`STRATA_D3_DMA_STREAM`, default on for EXL3) | 27.7-28.3 | 51-53 |
+  | + exllamav3's fused decode MoE kernels (`STRATA_EXL3_COOP`, default on for EXL3) | **29.7** | **48.6** |
+
+  - **S4c in the multi-token path.**  DSpark verify / serve decode calls split arena misses between PCIe and the CPU lane by
+    `--tier-batch-pcie`.  The CPU lane decodes a trellis expert in 4.6-13 ms per expert-token on an 8-core Zen 3; the card
+    does it in ~26 us after a ~7 MB DMA.  Arena-held EXL3 misses now always cross PCIe (on top of the native budget) in
+    `gpu_run_n_ex` as they already did in `gpu_run`; `STRATA_EXL3_CPU=1` restores the old split.
+  - **`exl3::expert_coop`** (`src/kernels/cuda/exl3_coop.cu`): exllamav3's `exl3_moe_coop` kernels (gate/up in one launch,
+    down in the next, rotations + activation fused through completion counters; dp4a register streaming at one row),
+    vendored in `third_party/exllamav3/coop` without the torch front end, with DeepSeek-V4's clamped SwiGLU added.  A
+    drop-in for `exl3::expert_grouped` on decode / verify launches of up to 64 entries, on the main and the remote card.
+    `test_ds41_exl3_coop` (real XQ-EXL3 experts, 6 classes x 5 shapes): max error 5-8e-4 of the output scale vs
+    expert_grouped; 1.3-2.1x faster per launch on the 4090 (3060: ~1180 -> ~450-530 us per 8 experts).
+    `STRATA_EXL3_COOP=0` / `STRATA_D3_DMA_STREAM=0` turn them off.
+  - The CPU lane no longer matters for EXL3 decode; the bottleneck now is the PCIe copy of the VRAM-cache misses
+    (~1.3 experts per layer call) and the drafter's acceptance (~1.45 tokens per DSpark pass at temperature 0.6).
+- **LoRA adapters at run time (`--lora`, 13 Dec):** `ds41_generate --lora FILE` (repeatable), `--lora-scaled FILE S` and
+  `--lora-scale S` load llama.cpp LoRA adapter GGUFs (`blk.N.<weight>.lora_a` / `.lora_b`, F32 / F16 / BF16, any rank) on
+  `attn_q_a`, `attn_q_b`, `attn_kv`, `attn_output_b` and the shared expert's gate / up / down: `y += S * alpha / r * B (A x)`
+  in F32 inside the graph, no merge, no requant, works on every DS4.1 file (XQ, XQ-EXL3).  Combines with `--ablate`.
+  Gate on XQ-EXL3 (64 prompt rows, greedy): a zero adapter is bit-equal to no adapter, a random one changes the logits.
+  `tools/v41/loop/sushi_lora_to_gguf.py` converts single-pass `sushi-dsv41-loop-v1` checkpoints (for example
+  spark-ds41f `simple-candidate-1`, Jordi Posthumus, MIT) to this format.
+- **Wide prompts on two cards (13 Dec):** `STRATA_WIDE_PROMPT=1` (layer-major prompt batches at ~0.44 MiB a column, one
+  expert sweep per layer and batch) now works with `--remote-device`: the remote tier ships the wide batch's rows off the
+  main card.  With `--prompt-batch 32768` the 4090 + 3060 serve config takes ~18-20K columns per batch.  Prompt speed on
+  XQ-EXL3 (4090 + 3060, serve): 9K 372 -> 435, 36K 517 -> 788, 70K ~573 -> 836, 131K 866 tok/s; greedy answers identical
+  to narrow batches, decode unchanged.  The prompt is NVMe-bound per sweep (the file tier, ~5 GB/s), so fewer sweeps = faster.
+  `STRATA_KV_GATHER=1` (one op writes each query's F16 key block) adds +5 % at 36K and +10 % at 70K with identical answers.
+- **Flash-attention blocks of 32 heads (`GGML_CUDA_FA512_NCOLS2=16|32|64`, opt-in, 13 Dec):** DS4.1 sparse attention (head
+  size 512, 64 heads on one K/V head) ran `flash_attn_ext_f16<512,512,1,8>`: 8 heads per block, so each block re-reads the
+  sequence's K/V; the generic switch has no 16/32/64-head case for 512.  The ggml patch (`tools/xolotl/ggml/xolotl-ggml.patch`)
+  adds those instances.  With `STRATA_KV_GATHER=1` on the serve config (frozen prompts, 9K / 36K / 70K): 463 / 807 / 931 ->
+  `=32` **498 / 907 / 1014** tok/s (+7 / +12 / +9 %), `=64` 509 / 925 / 1035.  `--ppl` (p9k, 9000 tokens): 32 NLL 2.1875 /
+  top-1 0.541 vs base 2.1904 / 0.543; KL(base -> fa32) mean 0.026, top-1 agreement 95.8 % (the block layout changes the
+  accumulation, so not bit-equal), greedy serve text identical at 8K and 64K, one near-tie word differs at 36K; `=64` flips
+  more near ties.  Unset = the generic 8-head kernels, as before.
+- **MXFP4 indexer keys on the tensor cores + no needless drafter reload (14 Dec):** with `--kv-fp4` the lightning indexer's keys
+  are MXFP4, which takes the fp32 `vec` kernel unless `STRATA_INDEXER_NVIS=1 GGML_CUDA_MXFP4_WMMA=1` (the checked fp16 WMMA path,
+  `tools/v41/ggml/INDEXER_FAST.md`).  On an RTX 4090: `test_ds41_indexer --cuda --large` 46/46 cases bit-equal, `--ppl` logits
+  bit-equal (1000 rows), prompt speed (serve config, 9K / 36K / 70K) 493 / 852 / 1019 -> 498 / 964 / 1134 tok/s.  Serve
+  (`STRATA_SERVE_DSPARK_EVICT`): the check that keeps the DSpark drafter loaded for a batch that fits used the narrow-batch
+  column sizes, so every wide batch over ~5.5K tokens freed the drafter and reloaded it (2.3-3.8 s) before the first token.
+  It now uses the wide sizes and also keeps the drafter when freeing it would not save an expert sweep
+  (`STRATA_SERVE_DSPARK_EVICT_SWEEPS=0`: the old rule): 9K prompt 498 -> 580 tok/s, same answer.
+- **Sampled DSpark drafts (opt-in):** `STRATA_DSPARK_SAMPLE=1` draws the drafts by Gumbel-max inside the draft graph and
+  accepts with min(1, p/q) + the residual max(0, p - q) (lossless at any temperature); `STRATA_DSPARK_SAMPLE_STATS=1`
+  prints the expected acceptance of argmax vs sampled drafts on the same rows.  Measured: a small gain on long reasoning at
+  T 1 (expected acceptance 0.67 -> 0.80 on the longest requests), neutral on prose and short requests; off by default.
+  Real-workload decode with the defaults (`ds41-engine.sh`: confidence cut 0.6, drafter experts 64, depth 4, lookup 14):
+  math 41-55 tok/s, code 37-43, edits 52-56 (lookup drafts), prose 22-29.
+- **Credits:** turboderp (exllamav3, MIT) for the EXL3 format, the encoder this build used and the fused MoE kernels.
+
 ## Latest (2026-10-15)
 
 - **Coding quality vs speed, measured on real tasks** (21 HumanEval + 10 tool calls, greedy; `~/AI/v41-dev/taskeval`):
@@ -576,7 +678,7 @@ resolve toward the cache. It trades quality for speed - measured: 0.05 → +9% d
   attention+router 16.5 -> 16.0 ms in the first A/B), all bit-exact on the CPU gates; an nsys profile decides what
   is kernel time and what is launch gaps.
 - DSpark (0731's native 5-token drafter) and n-gram drafting on the same verification path.
-- A server (OpenAI-compatible) and a merge back into a single multi-model Strata; a MiMo-V2.6-Flash engine is next.
+- A server (OpenAI-compatible) and a merge back into a single multi-model Xolotl; a MiMo-V2.6-Flash engine is next.
 
 ### Credits
 

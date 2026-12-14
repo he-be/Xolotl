@@ -142,7 +142,7 @@ def main() -> int:
     manifest = json.loads((src / "mtp-manifest.json").read_text())
     fn, qtype, block, block_bytes = QUANT[a.experts]
     w = gguf.GGUFWriter(a.out, "qwen4exp-mtp")
-    w.add_string("strata.mtp.source", "Qwen/Qwen3.8-Flash-Next BF16 checkpoint, mtp.* tensors")
+    w.add_string("strata.mtp.source", "BF16 checkpoint, mtp.* tensors (Qwen3.8-Flash-Next via mtp_fetch.py, or mtp_local.py)")
     w.add_string("strata.mtp.source_sha256", hashlib.sha256(
         json.dumps({t["name"]: t["sha256"] for t in manifest}, sort_keys=True).encode()).hexdigest())
     w.add_string("strata.mtp.expert_format", a.experts)
@@ -171,7 +171,10 @@ def main() -> int:
                            "relative_rms_error_first_experts": round(float(np.mean(errs)), 5),
                            "seconds": round(time.time() - t0, 1)})
         elif len(shape) == 1:
-            x = load_bf16(src / t["file"], shape)
+            if t.get("dtype") == "F32":          # norms kept F32 (the converter's own precision)
+                x = np.fromfile(src / t["file"], dtype="<f4").reshape(shape)
+            else:
+                x = load_bf16(src / t["file"], shape)
             w.add_tensor(name, x.astype(np.float32))
             report.append({"tensor": name, "format": "F32", "bytes": x.size * 4})
         else:

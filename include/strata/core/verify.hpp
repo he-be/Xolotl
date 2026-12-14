@@ -358,12 +358,31 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    /// --abl-capture (before init; null = off): the file the serve loop opens "ab".  init allocates a
+    /// [max_t][n_layers][2][n_embd] device staging and every captured window copies each layer's two mixed reads into
+    /// it (slot 0 = the attention read, slot 1 = the FFN read).  A record is written only by an armed run.
+    void set_abl_capture(std::FILE* f) { abl_file_ = f; }
+    /// Arm the NEXT run(): after it, append one f32 [n_layers][2][n_embd] record of row `row` (the served request's
+    /// last prompt token) to the capture file, in llama.cpp tools/abl-capture's layout (missing reads stay 0).
+    /// Cleared by that run; abl_disarm cancels it.
+    void abl_arm(int row) { abl_armed_ = true; abl_row_ = row; }
+    void abl_disarm() { abl_armed_ = false; }
     /// DFlash2 (before init): keep the completed outputs of these layers (zero-based; the mean of the hc streams) for every row of
     /// each window in a device buffer, tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  Single-stage
     /// verifiers only; STRATA_TAP_FILE (research dump) turns the same buffer on without this call.
-    void set_taps(const std::vector<int>& layers) { tap_req_ = layers; }
+    /// `block_input` (Xolotl --draft-tap block-input): each id names the attention input of the layer after it (core/tap_plan.hpp).
+    void set_taps(const std::vector<int>& layers, bool block_input = false) { tap_req_ = layers; tap_block_ = block_input; }
+    bool tap_block_input() const { return tap_block_; }
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
+    /// Xolotl layer split: each stage keeps the requested taps of its own layers. tap_total() = the landing row's taps (all
+    /// stages); tapping_chain() = every stage that owns a tapped layer keeps it, from this stage to the last. gather_taps copies
+    /// rows row0 .. row0 + rows - 1 of every stage's taps into `landing` ([rows][tap_total][n_embd] on `landing_device`, from row
+    /// dst_row0) on a private stream per stage, and makes `wait_stream` (the drafter's) wait for them.  Call after the window
+    /// has finished (its result was read).
+    int tap_total() const;
+    bool tapping_chain() const;
+    bool gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err);
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
@@ -635,13 +654,24 @@ private:
     // (pos, token, taps) records to the file.
     bool tap_on_ = false;
     std::vector<int> tap_req_;                    ///< set_taps
+    bool tap_block_ = false;                      ///< set_taps(..., block_input): the next layer's attention input
     std::vector<int> tap_layers_;                 ///< the tapped layer ids (zero-based, completed outputs)
     std::vector<int> tap_slot_;                   ///< layer -> slot in tap_layers_, or -1
     float* tap_dev_ = nullptr;                    ///< [max_t][n_taps][n_embd]
     float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]
+    cudaStream_t tap_cs_ = nullptr;               ///< Xolotl: gather_taps' copy stream on this stage's card
+    cudaEvent_t tap_ev_ = nullptr;
     float* h_tap_ = nullptr;     float* m_tap_ = nullptr;       ///< the mapped copy of tap_dev_
     std::FILE* tap_file_ = nullptr;
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
+    // --abl-capture: the two hyper-connection reads of every row, staged by the window graph into abl_dev_ and appended
+    // as one [n_layers][2][n_embd] f32 record when armed (set_abl_capture / abl_arm)
+    bool abl_armed_ = false;              ///< the next run() appends a record
+    int abl_row_ = 0;                     ///< the staged row it appends (T - 1 of a merged first window)
+    std::FILE* abl_file_ = nullptr;       ///< owned by the serve loop, not closed here
+    int abl_layers_ = 0;                  ///< g.n_layers: the record's layer count
+    float* abl_dev_ = nullptr;            ///< [max_t][n_layers][2][n_embd]
+    void abl_write(int T);
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
@@ -668,7 +698,7 @@ private:
     bool commit_pending_ = false;
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
-    FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
+    FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group)
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
@@ -688,6 +718,8 @@ private:
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // Looped adapter residual checkpoints
+    float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped adapter GDN a/b LoRA scratch
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns

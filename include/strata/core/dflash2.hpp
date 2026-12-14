@@ -20,6 +20,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
@@ -50,7 +52,25 @@ public:
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
 
     /// A new request: the ring is empty again.
-    void reset() { have_ctx_ = 0; }
+    void reset() { have_ctx_ = 0; valid_lo_ = 0; ring_hi_ = 0; }
+    /// Xolotl serve: K/V ring slots per layer (before load; default kRing = the window + 16). A ring wider than the window
+    /// keeps a conversation's rows across a rollback of up to (slots - window) positions, so the next request drafts on.
+    void set_ring_slots(int slots) { ring_slots_ = slots; }
+    /// --draft-q4 head|all (before bind): the draft vocabulary's head rows as Q4_0 (requantized from the target head's format,
+    /// as --mtp-q4 does for the MTP head): about half the head's VRAM and of the bytes it reads per round.  Needs a draft
+    /// vocabulary (the subset); the whole head stays as it is.
+    void set_head_q4(bool on) { head_q4_ = on; }
+    /// The draft head's bytes for `rows` rows of `row_bytes` in the target's format (what bind allocates; Q4_0 under set_head_q4)
+    uint64_t head_bytes(uint64_t row_bytes, int64_t rows, int64_t n_embd) const {
+        return head_q4_ ? (uint64_t) rows * (uint64_t) (n_embd / 32) * 18 : (uint64_t) rows * row_bytes;
+    }
+    int ring_slots() const { return ring_slots_; }
+    /// Xolotl serve: a request resumes the session at `resume`; the ring's rows match the new token history below `match`
+    /// (the common prefix of the new tokens and the ones fed before). Rows that cannot be trusted (another history, a gap, or
+    /// overwritten by later positions of a wider earlier run) are kept out of the drafter's attention (valid_lo).
+    void rewind(int64_t resume, int64_t match);
+    int64_t have_ctx() const { return have_ctx_; }
+    int64_t valid_lo() const { return valid_lo_; }
     /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
@@ -67,6 +87,10 @@ public:
     int mask_token() const { return mask_token_; }
     const std::vector<int>& tap_layers() const { return taps_; }
     cudaStream_t stream() const { return cs_; }
+    int device() const { return device_; }
+    /// Xolotl layer split: a [kRows][taps][n_embd] buffer on the drafter's card that the stages' taps are gathered into
+    /// (Verifier::gather_taps); the round graphs are captured on it (prepare(landing())).
+    float* landing() const { return landing_; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
     bool debug_rows(std::vector<float>& rows, std::string& err);
 
@@ -108,9 +132,14 @@ private:
     int64_t n_dvocab_ = 0;
     int32_t* dvocab_ = nullptr;
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
+    bool head_q4_ = false;          ///< set_head_q4: dhead_ holds Q4_0 rows
+    int32_t* cb_rowmap_ = nullptr;  ///< --draft-vocab packs: token -> codebook row (-1 outside the draft vocabulary), [vocab_]
+    int64_t cb_rows_ = 0;
+    bool head_to_q4(int head_type, int64_t row_bytes, int64_t rows, uint64_t& bytes, std::string& err);
     bool bound_ = false;
 
     // device buffers
+    float* landing_ = nullptr;      ///< Xolotl: the gathered taps of a layer split, [kRows][taps][n_embd]
     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
@@ -135,6 +164,13 @@ private:
     cudaGraphExec_t exec_[kRows + 1] = {};
     const float* graph_taps_ = nullptr;
     int64_t have_ctx_ = 0;
+    int64_t valid_lo_ = 0;          ///< rows below this are not attended (Xolotl serve: another history or a gap)
+    int64_t ring_hi_ = 0;           ///< one past the highest position written since the last reset
+    int ring_slots_ = kRing;
+    void note_rows(int64_t pos0, int64_t n) {   // a gap before pos0 leaves nothing below it usable
+        if (pos0 > have_ctx_) valid_lo_ = pos0;
+        ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
+    }
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
     bool timing_ = false;
 };

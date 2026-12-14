@@ -106,11 +106,24 @@ namespace strata::core
         std::vector<int32_t> draft_vocab;
         int draft_vocab_extra = 16384;  ///< rows kept free after the shortlist for draft_vocab_extend()
         int64_t kv_resident = 0;        ///< cells per KV head kept in VRAM, the rest in host RAM (0 = all in VRAM, -1 = auto: what fits)
+        /// The prompt chunk prefill_setup() will use, so load() reserves its scratch out of the weights' VRAM budget.
+        /// 0 = kPrefillDefaultCols.  Clamped to [kMaxCols, kPrefillMaxCols] like prefill_setup().
+        int64_t prompt_chunk = 0;
         int vram_reserve_mib = 0;       ///< VRAM left free for another program (the vision encoder) when budgeting
         /// xolotl: --layer-schedule "0-3,4-27,4-27,28-31": the physical layers to run, in order, overriding the file's
         /// own loop.  Repeated layers share weights (no extra VRAM for them) and get their own KV / GDN state.  Lets
         /// any dense file run a repeated-layer schedule without a merged copy.  Empty = the file's schedule.
         std::string layer_schedule;
+        /// xolotl: a llama.cpp LoRA adapter GGUF (F32/F16 lora_a/lora_b, rank <= 16) applied at run time:
+        /// y += scale * alpha / rank * B (A x), x = the projection's primal input (before any prism.hadamard transform).
+        /// Empty = env STRATA_DENSE_LORA (and STRATA_DENSE_LORA_SCALE), else none.
+        std::string lora;
+        float lora_scale = 1.0f;
+        /// xolotl: further adapters stacked on top of `lora` (repeat --lora on the command line).  Each keeps its own
+        /// scale and alpha; on a projection more than one adapts, their terms are summed (y += sum_i s_i B_i (A_i x)).
+        struct LoraSpec { std::string path; float scale = 1.0f; };
+        std::vector<LoraSpec> more_loras;   // + env STRATA_DENSE_LORA_MORE="a.gguf@1.25,b.gguf" (test modes)
+        std::string looped;              // xolotl: Looped-Qwen3.8 retrofit adapter GGUF (tools/looped/looped_to_gguf.py)
     };
 
     class DenseModel
@@ -119,10 +132,11 @@ namespace strata::core
         static constexpr int kMaxCols = 8;
         /// Largest chunk prefill_setup() will size its scratch for.  The GEMVs of a chunk are read once for all of its
         /// tokens, so a bigger chunk is nearly free until the chunk's activations stop fitting comfortably in VRAM.
-        static constexpr int64_t kPrefillMaxCols = 512;
+        static constexpr int64_t kPrefillMaxCols = 2048;
         /// The chunk prefill_setup() uses when asked for 0.  The scratch for one chunk is a couple of hundred MiB,
         /// which is nothing next to the weights, and every extra token in a chunk is one more weight read avoided.
-        static constexpr int64_t kPrefillDefaultCols = kPrefillMaxCols;
+        /// Kept below kPrefillMaxCols so the default does not reserve the bigger scratch the max would.
+        static constexpr int64_t kPrefillDefaultCols = 512;
 
         DenseModel();
         ~DenseModel();
@@ -150,6 +164,12 @@ namespace strata::core
 
         /// Forgets the conversation: zeroes the recurrent state, the last hidden state and the position.
         void reset();
+        /// xolotl: weight-space-programming capture (--wsp-capture).  The next prefill() of `n` tokens accumulates,
+        /// per execution slot, the residual after the slot summed over positions with cat >= 1 (think) and cat == 2
+        /// (pre-</think>), the FFN down-projection input summed over think positions, and |down output| summed over
+        /// think positions.  wsp_dump() writes the sums (float32) and resets them.
+        bool wsp_set(const int8_t* cat, int64_t n, std::string &err);
+        bool wsp_dump(const std::string &path, std::string &err);
         /// Number of tokens the state has consumed (= the next position).
         int64_t position() const { return pos_; }
 
@@ -235,6 +255,9 @@ namespace strata::core
         void set_embd_rows(const float *const *rows, int64_t n);
         /// The output head as native_mmvq reads it: weights (device or mapped), type, rows (= n_vocab).
         const void *head_weights() const;
+        /// xolotl: true for a prism.hadamard-folded file (Ternary Bonsai): the head reads H*(D*h), not h, so a drafter
+        /// that multiplies hidden states with head_weights() directly (DFlash2) cannot share it.
+        bool hadamard_folded() const;
         int head_type() const;
         int64_t head_rows() const;
 

@@ -68,6 +68,45 @@ in RAM plus VRAM (80 GiB arena). Per token ERNIE routes 10 experts in each of 42
 on the CPU, and that is now the limit. Next: DSpark speculative decoding (in progress) and GPU expert compute for prompt
 chunks.
 
+### XQT-93 on one and two cards (29 Nov 2026)
+
+Measured on the XQT-93 file (TQP expert tiers), 128-token greedy decodes, `--threads 7 --arena-gib 80`, with a route
+profile from `--rank-counts`; the two-card rows add `--vram-lru`:
+
+| | `--pcie` 0.25 (old default) | `--pcie` 0.55 | `--pcie` 0.8 (default since 29 Nov) | 1.0 |
+|---|---:|---:|---:|---:|
+| 1 card (4090) | 10.8-11.2 (4 runs) | 14.0-15.1 | **14.95-15.14** (4 runs) | 14.2-14.4 |
+| 2 cards (4090 dense + 3060 remote tier) | - | 19.6-21.3 | **21.3-21.4** | - |
+
+`--pcie` is the share of the decode misses (experts not in VRAM) that is copied over PCIe and run on the card instead
+of the CPU pool. ERNIE's TQP trellis experts are expensive on the CPU: the AVX2 kernel is compute-bound at ~11 GB/s on
+8 threads (~0.32 ms an expert on a Ryzen 7 5700X), while a PCIe copy plus the card's kernel takes ~0.2 ms, and the two
+paths run side by side. Raising the share from 0.25 to 0.8 moved the one-card tier from 8.3 to 5.4 s per 128 tokens;
+at 1.0 the PCIe copies become the wall. On two cards the 3060 already holds most of the misses, so the gain is small.
+
+### Gauntlet v3-small (29 Nov 2026)
+
+The XQT-93 file on the 4090 + 3060 (served config, `--pcie 0.8`), the same 6 tasks / 10 turns / 32K thinking budget as
+every row in the README table: **5.50 of 6** - 01, 04, 06, 09 and 10 solved (at turns 4, 10, 8, 4 and 6), 03-raytracer
+at 0.50; 61,621 completion tokens in 51 min, 21.6 tok/s decode, no truncation. One greedy run.
+
+Run the two-card arm with `--cuda-dev 0 --remote-device 1 --remote-gib 5..10` and both cards in `CUDA_VISIBLE_DEVICES`,
+large card first. Two things to know:
+
+- **The second card must be free.** The remote tier's scratch allocates on it; a 12 GB card already serving another
+  model (a few hundred MiB free) aborts with `ds4_moe: remote: d_scratch: out of memory`.
+- **Decode is not bit-reproducible run to run** on this tier. How many experts are resident differs slightly per run
+  (the prefetch/seed order), so an expert lands on the CPU in one run and PCIe in another; each path rounds
+  differently, and a near-tie flips (e.g. ` a bucket/` vs ` a bucket index`). Greedy still picks a real top token and
+  the meaning is unchanged, but an A/B needs a fixed placement or many reps to read: the run-to-run spread is ~15 %,
+  which also makes small flag deltas (e.g. `STRATA_HIT_FAST`) unmeasurable with one or two runs.
+
+DSpark: the exact noise-token embedding (a sidecar row the trunk's quantized table zeroed) lifted acceptance 1.27 ->
+1.83 drafts per step at the file's block 7. Block 3 raises acceptance to 68-75 %, but at both block sizes the verify
+pass costs more than plain decode needs for the tokens it accepts, so on this trunk DSpark is still slower than the
+plain path on one card (8.4 vs ~11) and on two (11.5 vs ~21). `tools/ernie/dspark_ref.py` rebuilds a draft block from
+the FP8 masters to check the drafter against the engine.
+
 ## Build and run
 
 ```bash
@@ -94,6 +133,7 @@ cmake --build build --target ernie_generate -j
 | `--arena-skip-resident` | experts the VRAM cache holds stay out of the RAM arena (room for the next-ranked ones) |
 | `--skip-miss W` / `--skip-file W` | decode: drop a VRAM-miss (or NVMe-only) expert weighing under W of the token's routing weight. A quality trade: measure first |
 | `--remote-device N` | a second CUDA card holds and computes the next-ranked experts |
+| `--cuda-dev N` | which ggml CUDA device the dense graphs run on (default 0). ggml may enumerate a small card first, so a dual-card run pins the big one explicitly (`--cuda-dev 0 --remote-device 1` with the big card first in `CUDA_VISIBLE_DEVICES`) |
 | `--stats` | the tier's hit / miss / timing counters |
 
 Rendered chat text uses ERNIE's own special tokens; pass `--no-bos` when the text already starts with them.

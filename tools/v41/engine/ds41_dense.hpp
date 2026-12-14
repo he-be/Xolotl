@@ -50,6 +50,9 @@ struct Ds41DenseConfig {
     int     kv_type = -1;
     /// model.py's activation rounding (ds41_ops.hpp): window K FP8, compressed KV FP4/E4M3, indexer q/k FP4.
     bool    act_quant = true;
+    /// --o-fp8 / STRATA_O_FP8=1 (or the GGUF key deepseek41.attention.output_fp8): model.py 1214's FP8 rounding of
+    /// the attention output before wo_a (with act_quant only).  Off for 1017 files.
+    bool    o_fp8 = false;
     /// --kv-fp4 (needs act_quant, CUDA): the compressed KV as NVFP4 and the indexer keys as MXFP4 - their fake-quant
     /// grids exactly (e2m1 x E4M3 per 16 / x 2^k per 32), packed bit for bit by the vendored ggml-cuda's set_rows
     /// (cpy-utils.cuh *_ds41_block): 4.5 / 4.25 bits a value instead of BF16's 16 - ~3.5x less KV VRAM at long ctx.
@@ -86,6 +89,21 @@ struct Ds41DenseConfig {
     int cuda_device = -1;   ///< CUDA ordinal (for peer copies); -1 = unknown
     /// Layers below layer_lo whose KV / indexer state is copied from the previous pipeline stage at handoff.
     std::vector<int64_t> shadow_layers;
+    /// --loop-adapter FILE (opt-in): a looped DeepSeek-V4.1 adapter (tools/v41/loop/dsv41_loop_to_gguf.py; jasontitus's
+    /// dsv41-loop-eval release).  Layers [core_lo, core_hi) run loop_passes times per token; pass p >= 1 starts from
+    /// WorkspaceEntry(anchor, pass p-1's output), uses the anchor's attention pre-mix, carries the core LoRA and its own
+    /// 128-row window rings (the core layers only read the compressed KV of layers below them); the coda layers carry
+    /// their LoRA.  Empty = off: no tensor, graph node or key changes.
+    /// loop_passes 1 = spark-ds41f "Gear 1" (VLLM_DS41_LOOP_ANCHOR_ONLY + ANCHOR_1PASS): pass 0 skipped, the core runs
+    /// once with its LoRA from the anchor-only entry of slot 1 (identity when its gm is all zero, e.g. simple-candidate-1).
+    std::string loop_adapter;
+    /// --lora FILE / --lora-scaled FILE S (repeatable, 13 Dec 2026): llama.cpp LoRA adapter GGUFs on the dense projections
+    /// (blk.N.{attn_q_a, attn_q_b, attn_kv, attn_output_b, ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp}.weight .lora_a /
+    /// .lora_b, F32 / F16 / BF16, any rank): y += S * alpha / rank * B (A x), adapters on one projection summed (as
+    /// xolotl-dense's --lora).  Routed experts, attn_output_a and the MTP draft layers take none (reported at load).
+    std::vector<std::pair<std::string, float>> loras;
+    int   loop_passes = 2;
+    float loop_cd_omega = 0.0f;   ///< LoopCD-Hidden (arXiv 2610.02185) before the coda, against the previous pass
 };
 
 class Ds41Dense {
@@ -230,6 +248,7 @@ public:
     /// layer reads the state finish just wrote, so the result is identical to finish() then predict(), with one graph
     /// launch / sync / readback less per layer.  top_ids gets the next layer's top n_top (<= 16) predicted experts.
     bool finish_predict(int il, const float * routed_sum, int next_il, int * top_ids, int n_top);
+    bool finish_predict_multi(int il, const float * routed_sum, int next_il, int * top_ids);
     /// STRATA_ATTN_AHEAD (decode, opt-in): finish_predict(), with next_il's attention graph and its readbacks queued
     /// right behind it on the same stream; returns once the prediction has landed, while that attention runs on, and
     /// the caller's attn_router(next_il) then only waits for it.  The same graphs in the same order: the same bits.
@@ -345,6 +364,23 @@ public:
     /// Gate tap: an index source layer's top-k rows of the current pass (n * K ints, token-major; K = min(cap, top-k))
     /// and their visibility mask; empty for other layers.
     bool read_sel(int il, std::vector<int> & sel, std::vector<float> & mask, int * K);
+    /// DFly2 drafter taps (the bound slot, after a pass): layer il's window K ring [DH, RAW] and its kv source's
+    /// compressed KV (device tensors), and for pass column `col` its top-k rows + their 0 / -inf mask (host, K each)
+    /// plus the hc state's pre mix of that column (HC floats; the state itself: read_state_cols).  il must be an
+    /// index source layer with a compressed source.
+    bool dfly2_tap(int il, int col, ggml_tensor ** raw, ggml_tensor ** comp, std::vector<int32_t> & sel,
+                   std::vector<float> & mask, int * K);
+    bool read_pre_col(int col, std::vector<float> & pre);
+    /// ---- --loop-adapter (cfg.loop_adapter).  The driver runs layers 0..core_lo-1, loop_anchor(), then for p = 0..T-1
+    /// the core layers (loop_next(p) before every pass p >= 1), then loop_coda() and the coda + the rest.  Every call is
+    /// over the current pass's columns [0, n).  Fused finish+next-layer graphs must not cross these calls.
+    bool loop_on() const;
+    int  loop_passes() const;
+    int  loop_core_lo() const;
+    int  loop_core_hi() const;
+    bool loop_anchor();          ///< after finish(core_lo - 1): keep the hc state and its pre-mix as the anchor
+    bool loop_next(int p);       ///< after pass p-1's finish(core_hi - 1): entry -> hc state, anchor pre-mix, pass p
+    bool loop_coda();            ///< after the last pass: LoopCD (omega != 0), back to pass 0's rings
     /// The x state after begin (+ the Engram add of the layer `il`, when il is an Engram layer) - gate tap.
     const std::string & last_error() const;
     /// A loaded weight on the backend (nullptr if absent) - for sharing the trunk head with the DSpark draft stack.

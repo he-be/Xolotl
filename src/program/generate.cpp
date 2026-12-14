@@ -1,3 +1,4 @@
+#include "strata/kernels/gdn_gate.hpp"
 #include "strata/kernels/expert_keep.hpp"
 #include "strata/core/logit_bias.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
@@ -27,6 +28,9 @@
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/exl3_model.hpp"
+#include "strata/core/exl3_ops.hpp"
+#include "strata/kernels/exl3.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -79,6 +83,7 @@
 #include "strata/core/gated_proposal.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
+#include "strata/core/tap_plan.hpp"
 #include "strata/core/draft_cap.hpp"
 #endif
 #include "strata/prefill/kva.hpp"
@@ -111,11 +116,15 @@
 #endif
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_source.hpp"
+#include "strata/spec/drafter_choice.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_start.hpp"
 #include "strata/program/batch_groups.hpp"
 #include "strata/program/pipe_probe.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/abl_proj.hpp"
+#include "strata/kernels/lora_stack.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
@@ -525,6 +534,7 @@ struct Options {
     /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
+    bool model_no_ple = false;        // the model has no PLE at all (Qwen4 without ple_layer_ids): no_ple is then exact
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
     bool gr_fp32_activations = false;  // pinned CUDA single-token BF16 activation contract
@@ -557,6 +567,10 @@ struct Options {
     bool cpu_oracle_q8_0 = false;      // pinned x86 activation scales/codes at both expert stages
     std::string native_head_gguf;      // native output.weight experiment; same model shard as the pack
     std::vector<std::string> native_dense_gguf; // repeat for native GDN/QSA projection shards
+    /// --exl3 DIR (exl3-port M4a): the Ember-4 artifact beside the pack - dense.exl3 + exl3_dense.txt (the dense
+    /// EXL3 records injected into the WeightTable) and experts.exl3 + exl3_experts.txt (every (layer,expert) blob,
+    /// all resident).  Requires --native + --ple-gguf + --spec>=2; the matmuls not wired for EXL3 yet refuse.
+    std::string exl3_dir;
     /// Every shard of --native's model (strata::gguf_split_paths: the metadata shard first; a missing shard is an
     /// error) and of --native-head-gguf's (the same list unless that names another model).
     std::vector<std::string> native_shards, native_head_shards;
@@ -589,6 +603,10 @@ struct Options {
     /// and the two injection vectors.  It separates `linear_attn_out-<l>` from `ffn_out-<l>`, which the residual
     /// ladder cannot.  **CAPTURED INTO THE LAYER GRAPHS**, so it must be armed before `session_capture`.
     std::string dump_halves;
+    /// --abl-capture PATH (or STRATA_ABL_CAPTURE): --serve, opt-in.  Append one float32 record per served request -
+    /// [n_layers][2][n_embd], the first decode window's attention read then FFN read of its last prompt token - the
+    /// layout llama.cpp tools/abl-capture/abl-capture.cpp writes (missing reads 0).  Off: nothing is staged.
+    std::string abl_capture;
     /// P0.S8's routing trace, and a prerequisite the Phase 3 plan names explicitly.  One record per layer per
     /// position: `int32 layer, int32 k, k int32 ids, k float weights`.  It is what a hit-rate curve for a
     /// candidate VRAM expert cache is computed from, and it needs no new kernels - the doorbell already
@@ -900,6 +918,8 @@ struct Options {
     std::string draft, draft_model;
     double draft_conf = 0.0;   ///< --draft-conf P: with --draft dflash2 the window ends where the product of the selector's probabilities falls below P (replaces --spec-min-p)
     int draft_cap = 0;   ///< --draft-cap N: the widest verify window with --draft dflash2 (0 = by card class, see where the drafter loads)
+    std::string draft_q4;   ///< --draft-q4 head|all (opt-in): the DFlash2 draft head (head) as Q4_0; "" = off
+    bool draft_tap_block = false;   ///< Xolotl --draft-tap block-input: the pack reads each target layer's NEXT attention input (core/tap_plan.hpp)
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
@@ -907,11 +927,20 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    std::string abl_proj;                  ///< --abl-proj FILE[:SCALE] (abl_proj.hpp): a runtime low-rank projection on the block outputs
+    /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
+    std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
+    int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
+    float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
 };
+
+/// The name this binary was invoked as (basename of argv[0]), so `xolotl --help` says xolotl while
+/// `strata --help` - the same engine through the symlink/copy - keeps saying strata.
+static std::string prog_name = "strata";
 
 void usage() {
     std::fprintf(stderr,
-                 "strata generate --pack DIR --tokens \"1,2,3\" [options]\n"
+                 "%s generate --pack DIR --tokens \"1,2,3\" [options]\n"
                  "\n"
                  "  --pack DIR           the pack directory (default pack/full)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
@@ -967,6 +996,9 @@ void usage() {
                  "  --embd-gguf PATH     the token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py:\n"
                  "                       BF16 as the checkpoint ships it; mapped host memory, no VRAM)\n"
                  "  --native-dense-gguf PATH native GDN/QSA/shared projections; repeat for each source model shard\n"
+                 "  --exl3 DIR           EXL3 artifact beside the pack (dense.exl3/exl3_dense.txt + experts.exl3/\n"
+                 "                       exl3_experts.txt): the dense records are injected and every expert pair is\n"
+                 "                       VRAM-resident.  Requires --native, --ple-gguf and --spec >= 2\n"
                  "  --expert-cache-cpu-order  experimental GPU expert reduction matching CPU order\n"
                  "  --max-new N          tokens to generate (default 16)\n"
                  "  --max-context N      KV/state capacity (default 4096)\n"
@@ -994,6 +1026,10 @@ void usage() {
                  "  --shared-late        A/B: shared expert after the CPU pool (default: overlapped with it)\n"
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
                  "  --vision             --serve takes images too (GENI requests; embeddings from strata-vision)\n"
+                 "  --abl-capture PATH   --serve (opt-in): append one float32 record per request - [n_layers][2][n_embd],\n"
+                 "                       the first decode window's attention read then FFN read of the last prompt token,\n"
+                 "                       llama.cpp tools/abl-capture's layout.  STRATA_ABL_CAPTURE=PATH too; off: nothing\n"
+                 "                       is staged.  Not with --layer-split (v1)\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: sized from the free RAM, up to 8192; 0 = off)\n"
@@ -1062,11 +1098,19 @@ void usage() {
                  "                       and keeps the MTP layer loaded as the fallback (opt-in, Flash-Next, CUDA / HIP)\n"
                  "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0 = --spec-min-p)\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 5 on Strix Halo / iGPU, --spec as given elsewhere)\n"
+                 "  --draft-q4 head|all  opt-in: the DFlash2 draft head as Q4_0 (about half its VRAM and of its reads per round)\n"
+                 "  --draft-tap output|block-input  which tensor of each target layer the DFlash2 pack reads (default output: the layer's\n"
+                 "                       completed output, the Flash-Next packs; block-input: the next layer's attention input, the Qwen4 RadixArk pack)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --abl-proj FILE[:SCALE]  opt-in: y -= s Q (Q^T y) on the token mixer and MoE block outputs of every\n"
+                 "                       layer at run time (ABLQ/ABL2 sidecar; off = no-op)\n"
+                 "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
+                 "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8)\n"
+                 "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -1188,7 +1232,8 @@ void usage() {
                  "                       whole round (the arena: copy-in only).  Not bit-exact run to run.  Without the flag,\n"
                  "                       the expert arena on one CUDA GPU (no --batch) starts blocking and tries it for a\n"
                  "                       while when the swaps hold the windows up, keeping it only if it is faster; 0 = the\n"
-                 "                       blocking tier always (also STRATA_ADAPT_ASYNC=0); 1 = always on.\n");
+                 "                       blocking tier always (also STRATA_ADAPT_ASYNC=0); 1 = always on.\n",
+                 prog_name.c_str());
 }
 
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
@@ -2881,11 +2926,47 @@ static bool prepare_gated_window(strata::core::gated::Packet& packet,
     return true;
 }
 
+// EXL3: the lm_head record's effective rows as GGUF Q8_0 in a NativeHead (DFlash2 gathers its draft-vocabulary rows from it at
+// bind, then the full table is released).  ~0.54 GiB transient for Qwen4's 248,320 x 2048 head.
+static bool exl3_draft_head(const strata::core::WeightTable& wt, strata::core::NativeHead& head, std::string& err) {
+    const auto* r = strata::core::exl3ops::rec_of(wt.find("output.weight"));
+    if (r == nullptr) { err = "EXL3: output.weight is not an EXL3 record"; return false; }
+    const uint64_t bytes = (uint64_t) r->n * (uint64_t) (r->k / 32) * 34;
+    const int chunk = 8192;
+    uint8_t* q8 = nullptr;
+    __half* scratch = nullptr;
+    if (cudaMalloc((void**) &q8, bytes) != cudaSuccess || cudaMalloc((void**) &scratch, (size_t) chunk * r->k * 2) != cudaSuccess) {
+        if (q8) cudaFree(q8);
+        err = "EXL3: the draft head's Q8_0 rows do not fit";
+        return false;
+    }
+    cudaError_t e = cudaSuccess;
+    for (int n0 = 0; e == cudaSuccess && n0 < r->n; n0 += chunk)
+        e = strata::kernels::exl3::effective_rows_q8_0(r->trellis, (const __half*) r->suh, (const __half*) r->svh, r->k, r->n, r->k2,
+                                                      r->cb, n0, std::min(r->n, n0 + chunk), scratch, q8, nullptr);
+    if (e == cudaSuccess) e = cudaDeviceSynchronize();
+    cudaFree(scratch);
+    if (e != cudaSuccess) { cudaFree(q8); err = std::string("EXL3: draft head: ") + cudaGetErrorString(e); return false; }
+    std::fprintf(stderr, "strata generate: EXL3: lm_head effective rows -> Q8_0 draft-head source (%.2f GiB, transient)\n",
+                 (double) bytes / 1073741824.0);
+    return head.adopt(q8, bytes, r->k, r->n, 8, err);
+}
+
 int main(int argc, char** argv) {
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // The name on screen is the name invoked: xolotl or strata (aliases of the same engine).
+    if (argc > 0 && argv[0] && *argv[0]) {
+        std::string invoked = argv[0];
+        const size_t cut = invoked.find_last_of("/\\");
+        if (cut != std::string::npos) invoked.erase(0, cut + 1);
+        if (invoked.size() > 4 && (invoked.compare(invoked.size() - 4, 4, ".exe") == 0 ||
+                                   invoked.compare(invoked.size() - 4, 4, ".EXE") == 0))
+            invoked.resize(invoked.size() - 4);
+        if (!invoked.empty()) prog_name = invoked;
+    }
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     {   // 0.2.1.2: hipblas / libhipblaslt / rocblas are delay-loaded (CMakeLists.txt) and live in <exe folder>\rocm\bin, which only the
         // launcher puts on PATH; make the folder part of this process's DLL search, so `strata.exe --version` run straight from the
@@ -2906,7 +2987,7 @@ int main(int argc, char** argv) {
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
     for (int i = 1; i < argc && i < 3; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
-            std::printf("strata %s\n", STRATA_VERSION);
+            std::printf("%s %s\n", prog_name.c_str(), STRATA_VERSION);
             return 0;
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
@@ -3076,6 +3157,7 @@ int main(int argc, char** argv) {
         else if (a == "--native-head-gguf") o.native_head_gguf = next("--native-head-gguf");
         else if (a == "--embd-gguf") o.embd_gguf = next("--embd-gguf");
         else if (a == "--native-dense-gguf") o.native_dense_gguf.push_back(next("--native-dense-gguf"));
+        else if (a == "--exl3") o.exl3_dir = next("--exl3");
         else if (a == "--no-capture") o.no_capture = true;
         else if (a == "--no-pool") o.no_pool = true;
         else if (a == "--sync-every-layer") o.sync_every_layer = true;
@@ -3206,6 +3288,7 @@ int main(int argc, char** argv) {
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
+        else if (a == "--abl-capture") o.abl_capture = next("--abl-capture");
         else if (a == "--split-device") o.split_device = next("--split-device");
         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
@@ -3276,8 +3359,19 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
+        else if (a == "--draft-tap") {
+            const std::string v = next("--draft-tap");
+            if (v == "block-input" || v == "block") o.draft_tap_block = true;
+            else if (v == "output") o.draft_tap_block = false;
+            else { std::fprintf(stderr, "xolotl: --draft-tap takes output or block-input\n"); return 2; }
+        }
         else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
+        else if (a == "--draft-q4") {
+            o.draft_q4 = next("--draft-q4");
+            if (o.draft_q4 == "off") o.draft_q4.clear();
+            else if (o.draft_q4 != "head" && o.draft_q4 != "all") { std::fprintf(stderr, "xolotl: --draft-q4 takes head, all or off\n"); return 2; }
+        }
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
@@ -3310,6 +3404,10 @@ int main(int argc, char** argv) {
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
+        else if (a == "--abl-proj") o.abl_proj = next("--abl-proj");
+        else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
+        else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
             std::string e;
@@ -3606,6 +3704,25 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    // --abl-capture (or STRATA_ABL_CAPTURE): the served requests' first decode windows, one [n_layers][2][n_embd]
+    // record each.  v1 runs one stage only: a record's layer order is the whole model's, so a split is refused rather
+    // than writing per-stage records that would need concatenating.
+    if (o.abl_capture.empty()) {
+        const char* env = std::getenv("STRATA_ABL_CAPTURE");
+        if (env != nullptr && env[0] != '\0') o.abl_capture = env;
+    }
+    if (!o.abl_capture.empty()) {
+        if (!o.serve) {
+            std::fprintf(stderr, "strata generate: --abl-capture needs --serve (it captures a served request's first "
+                                 "decode window)\n");
+            return 2;
+        }
+        if (!o.layer_split.empty()) {
+            std::fprintf(stderr, "strata generate: --abl-capture does not support --layer-split (v1: one stage, so a "
+                                 "record holds every layer in order)\n");
+            return 2;
+        }
+    }
     bool multi_gpu = !split_devs.empty() && !split_same;   // cleared by --split-skip-if-fits before any stage loads
     // STRATA_PRIMARY_DEVICE: a later stage's list (`--split-device` values must be > 0) still assumes the
     // primary is device 0 - refuse the combination rather than mis-place a stage.  The peer tier takes the
@@ -3836,12 +3953,23 @@ int main(int argc, char** argv) {
                 const strata::GgufModel model(o.native_shards);
                 size_t at = 0;
                 if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
+                // Qwen4 (transformers #51678): PLE is opt-in (ple_layer_ids), so a model may have none.  No table AND no
+                // PLE projections (blk.1.ple_*) AND no <arch>.ple.layers key = a model without PLE, which runs exactly
+                // with the PLE off - not the --no-ple ablation of a model that has one.
+                else if (model.find("blk.1.ple_key.weight") == nullptr && model.find("blk.1.ple_value.weight") == nullptr) {
+                    const strata::GgufFile meta(o.native_shards.front());
+                    const strata::MetaValue* pl = meta.get(std::string(strata::model_family_arch(strata::model_family(meta))) + ".ple.layers");
+                    if (pl == nullptr || pl->count == 0) { o.model_no_ple = true; o.no_ple = true; }
+                }
             }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
             return 2;
         }
-        if (o.no_ple || o.ple_gguf.empty()) {
+        if (o.model_no_ple) {
+            std::fprintf(stderr, "strata generate: the model has no PLE (no per_layer_token_embd / blk.1.ple_* / ple.layers): "
+                                 "running without it\n");
+        } else if (o.no_ple || o.ple_gguf.empty()) {
             std::fprintf(stderr, "strata generate: --native requires --ple-gguf (the PLE key is native too), and no "
                                  "shard of the model holds per_layer_token_embd.weight\n");
             return 2;
@@ -3851,6 +3979,7 @@ int main(int argc, char** argv) {
         o.native_bf16 = o.native_bf16_extra = true;
         o.native_ple_key = o.native_moe_combine = o.native_gdn = o.native_router = true;
         o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
+        if (o.model_no_ple) o.native_ple_key = o.native_ple_postops = false;
         if (o.native_head_gguf.empty()) o.native_head_gguf = o.native_preset;
         if (o.native_dense_gguf.empty()) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
@@ -3868,6 +3997,55 @@ int main(int argc, char** argv) {
         }
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
+    }
+    // ---- EXL3 (exl3-port M4a): every expert resident in VRAM, every dense EXL3 record injected.  The compute
+    // paths are NOT wired in this slice - each one that is reached refuses with "EXL3: <site> not wired yet".
+    const bool exl3_mode = !o.exl3_dir.empty();
+    if (exl3_mode) {
+        auto refuse = [&](const char* what) {
+            std::fprintf(stderr, "strata generate: --exl3 refuses %s\n", what);
+            return 2;
+        };
+        if (o.native_preset.empty())
+            return refuse("a run without --native (the EXL3 artifact is read beside the model file)");
+        if (o.no_ple || o.ple_gguf.empty()) return refuse("a run without --ple-gguf");
+        if (o.spec < 2) return refuse("--spec below 2 (the verify window is the decode path)");
+        if (o.batch > 0) return refuse("--batch");
+        if (o.pipeline_windows > 0) return refuse("--pipeline-windows");
+        if (!o.layer_split.empty()) return refuse("--layer-split");
+        if (o.peer_device >= 0) return refuse("--peer-device");
+        if (std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; }))
+            return refuse("--expert-cache-remote (helper caches)");
+        if (o.mmap_experts) return refuse("--mmap-experts (experts are uploaded to VRAM)");
+        if (o.resident_cpu_experts || o.resident_budget > 0) return refuse("--resident-cpu-experts / --resident-budget-gib");
+        if (o.vram_elastic) return refuse("--vram-elastic");
+        if (o.prefill_head_alias) return refuse("--prefill-head-alias");
+        if (o.keep_canonical) return refuse("--keep-canonical (the pack has no canonical rows for these names)");
+        if (const char* nb = std::getenv("STRATA_EXPERT_NIBBLE"); nb != nullptr && nb[0] != '\0' && nb[0] != '0')
+            return refuse("STRATA_EXPERT_NIBBLE");
+        if (!o.native_head_gguf.empty() && o.native_head_gguf != o.native_preset)
+            return refuse("--native-head-gguf (the EXL3 output.weight serves the head)");
+        {
+            std::error_code ec;
+            if (std::filesystem::exists(std::filesystem::path(o.pack) / "native_experts.txt", ec))
+                return refuse("a pack carrying native_experts.txt (its layout is the GGUF-expert layout)");
+        }
+        // Ember's dense GGUF has no output.weight: the injected EXL3 record is the only head.
+        o.native_head_gguf.clear();
+        // Every projection the native-dense loader serves is EXL3 here; the GGUF beside the pack holds only the
+        // non-EXL3 tensors, which the PACK carries canonically (747 MiB loaded above).  NativeDense would refuse
+        // with "no supported GDN/QSA matrices", and the PLE key is the pack's BF16 one, not a GGUF projection.
+        o.native_dense_gguf.clear();
+        o.native_ple_key = false;
+        // all resident: no admission policy, no profile fill, no per-layer ranges
+        o.expert_cache_per_layer = false;
+        if (!o.expert_profile.empty()) {
+            std::fprintf(stderr, "strata generate: EXL3: --expert-profile is ignored (every expert is resident)\n");
+            o.expert_profile.clear();
+        }
+        o.expert_cache = 0;   // sized from the pair table below (10,240 slots)
+        std::fprintf(stderr, "strata generate: EXL3 mode: dense + expert records from %s; matmuls not wired yet "
+                             "will refuse with \"EXL3: <site> not wired yet\"\n", o.exl3_dir.c_str());
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
@@ -4102,7 +4280,9 @@ int main(int argc, char** argv) {
 #endif
         }
     }
-    const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    // EXL3 mode is "native" for the embedding / spec / prefill / native-contract gates, but its expert layout is
+    // the pair table (no native_experts.txt, no canonical experts.bin).
+    const bool native_pack = strata::kernels::cpu::expert_layout().native || exl3_mode;
     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
     // the arena are then today's, byte for byte)
     const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
@@ -4312,6 +4492,18 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                // the DeltaNet output gate (tools/qwen4/convert_qwen4.py writes <arch>.ssm.output_gate; absent = sigmoid,
+                // every Flash-Next file).  Qwen4 checkpoints default to SiLU (transformers: output_gate_type or hidden_act).
+                if (const strata::MetaValue* v = model_gguf.get(p + "ssm.output_gate")) {
+                    if (v->s == "silu" || v->s == "swish") strata::kernels::set_gdn_gate_silu(true);
+                    else if (v->s != "sigmoid") {
+                        std::fprintf(stderr, "strata generate: %s carries ssm.output_gate '%s' - sigmoid or silu only\n",
+                                     o.native_preset.c_str(), v->s.c_str());
+                        return 2;
+                    }
+                    std::fprintf(stderr, "strata generate: DeltaNet output gate %s (from the model file)\n",
+                                 strata::kernels::gdn_gate_silu() ? "SiLU" : "sigmoid");
+                }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata generate: reading the model's geometry from %s: %s\n",
                              o.native_preset.c_str(), e.what());
@@ -4557,6 +4749,42 @@ int main(int argc, char** argv) {
                          "skipped: served natively)\n",
                  (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
     mem_mark("the pack weights");
+
+    // ---- EXL3: parse + validate both tables, upload dense.exl3 and inject its 271 records.  This MUST happen
+    // before wt.find("output.weight") (~1,900 lines below): Ember's pack has no such row, and the missing-head
+    // message is the first hard failure without the injection.
+    strata::core::Exl3Model exl3_model;
+    if (exl3_mode) {
+        if (!exl3_model.load(o.exl3_dir, g.n_layers, g.n_expert, g.n_embd, g.n_ff, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (!exl3_model.upload_dense(err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (!exl3_model.inject_dense(wt, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        exl3_model.set_v_head_maps((int) g.ssm_k_heads, (int) g.ssm_v_heads, (int) g.ssm_state_size, (int) g.ssm_state_size);
+        strata::core::set_exl3_active(true);
+        {   // the EXL3 matmul scratch, before any graph capture (the largest k + n: the head, 2048 + vocab)
+            long long max_kn = 0;
+            for (const auto& d : exl3_model.dense()) max_kn = std::max<long long>(max_kn, (long long) d.rec.k + d.rec.n);
+            if (!strata::core::exl3ops::init(max_kn, (int) g.n_embd, (int) g.n_ff, err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        std::fprintf(stderr, "strata generate: EXL3: %zu dense records (%.2f GiB) injected, %zu expert pairs "
+                             "(%.2f GiB) in the table; VRAM after the dense upload: %.2f GiB free of %.2f GiB\n",
+                     exl3_model.dense_records(), (double) exl3_model.dense_bytes() / 1073741824.0,
+                     exl3_model.expert_pairs(), (double) exl3_model.expert_bytes() / 1073741824.0,
+                     (double) fb / 1073741824.0, (double) tb / 1073741824.0);
+    }
 
     strata::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
@@ -4861,6 +5089,55 @@ int main(int argc, char** argv) {
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         ss.ple.consts = strata::kernels::ple_artifact_consts();
+        {   // the hash constants of the model the table belongs to (qwen4exp.ple.*: llama.cpp's converter writes them; a
+            // Qwen4-35B-A3B file has its own 10M-base vocab sizes and multipliers). Flash-Next's transcribed set is the
+            // fallback for a table file without the arrays.
+            //
+            // A SPLIT GGUF KEEPS METADATA IN SHARD 1 ONLY.  A table-only shard (the ISTA GSQ-RCO n-gram GGUF, a
+            // llama.cpp -00002-of-000N file) has no qwen4exp.ple.* arrays, so reading them from --ple-gguf alone fell
+            // through to Flash-Next's 20M-base set: every 10M-base Qwen4 row is then hashed with the wrong modulus and
+            // offsets, half of the indices land past the table's 160M rows (read_row returns zeros for them) and the
+            // rest read the wrong row.  The table shard is tried first; the model's metadata is the next source.
+            auto read_consts = [&](const strata::GgufFile& pf, const std::string& where) -> int {
+                strata::MetaValue mv, ov, vv;
+                if (!(pf.get_full("qwen4exp.ple.layer_multipliers", mv) && pf.get_full("qwen4exp.ple.head_offsets", ov) &&
+                      pf.get_full("qwen4exp.ple.head_vocab_sizes", vv)))
+                    return 0;   // no PLE arrays here
+                if (mv.items.size() != (size_t) strata::kernels::NGRAM_SIZE ||
+                    ov.items.size() != (size_t) strata::kernels::PLE_N_HEADS ||
+                    vv.items.size() != (size_t) strata::kernels::PLE_N_HEADS) {
+                    std::fprintf(stderr, "strata generate: %s: qwen4exp.ple.* arrays have %zu / %zu / %zu items, the "
+                                         "engine hashes %d multipliers and %d heads\n", where.c_str(),
+                                 mv.items.size(), ov.items.size(), vv.items.size(), strata::kernels::NGRAM_SIZE,
+                                 strata::kernels::PLE_N_HEADS);
+                    return -1;
+                }
+                for (int i = 0; i < strata::kernels::NGRAM_SIZE; ++i) ss.ple.consts.mult[i] = mv.items[(size_t) i].u;
+                for (int i = 0; i < strata::kernels::PLE_N_HEADS; ++i) {
+                    ss.ple.consts.offset[i] = ov.items[(size_t) i].u;
+                    ss.ple.consts.vocab[i] = vv.items[(size_t) i].u;
+                }
+                return 1;
+            };
+            try {
+                int got = read_consts(strata::GgufFile(o.ple_gguf), o.ple_gguf);
+                if (got == 0 && !o.native_shards.empty()) {
+                    got = read_consts(strata::GgufFile(o.native_shards.front()), o.native_shards.front());
+                    if (got == 1)
+                        std::fprintf(stderr, "strata generate: %s carries no qwen4exp.ple.* arrays (a table-only shard); the "
+                                             "PLE hash constants come from the model's metadata shard %s\n",
+                                     o.ple_gguf.c_str(), o.native_shards.front().c_str());
+                    if (got == 0)
+                        std::fprintf(stderr, "strata generate: neither %s nor the model's metadata shard has "
+                                             "qwen4exp.ple.*; the PLE hash uses the built-in Flash-Next constants\n",
+                                     o.ple_gguf.c_str());
+                }
+                if (got < 0) return 1;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata generate: reading the PLE hash constants from %s: %s\n", o.ple_gguf.c_str(), e.what());
+                return 1;
+            }
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -4888,6 +5165,50 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!o.abl_proj.empty()) {
+        std::string ab_sum, ab_err;
+        if (!strata::kernels::abl_proj_load(o.abl_proj, (int) g.n_embd, ab_sum, ab_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", ab_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: abl projection loaded (%s) from %s\n", ab_sum.c_str(), o.abl_proj.c_str());
+    }
+    {   // XOLOTL_HEAD_LORA (A/B, 8 Dec): the Unbound lm_head calibration in situ
+        std::string hl_sum, hl_err;
+        if (!strata::kernels::head_lora_load_env((int) g.n_embd, (int64_t) g.n_vocab, hl_sum, hl_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", hl_err.c_str());
+            return 2;
+        }
+        if (!hl_sum.empty()) std::fprintf(stderr, "strata generate: head LoRA loaded (%s)\n", hl_sum.c_str());
+        std::string ls_sum, ls_err;   // XOLOTL_LORA_STACK (A/B, 8 Dec): Unbound's dense LoRAs in situ
+        if (!strata::kernels::lora_stack_load_env((int) g.n_layers, ls_sum, ls_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", ls_err.c_str());
+            return 2;
+        }
+        if (!ls_sum.empty()) std::fprintf(stderr, "strata generate: LoRA stack loaded (%s)\n", ls_sum.c_str());
+    }
+    // ---- --loop-adapter (Looped Qwen3.8-Flash-Next, alesha-pro; strata/kernels/loop_adapter.hpp): loaded before the first
+    // session_bytes() so the VRAM plan counts the extra passes' GDN / QSA state slots.  One compute stage only.
+    if (!o.loop_adapter.empty()) {
+        if (multi_gpu) {
+            std::fprintf(stderr, "strata generate: --loop-adapter currently requires a single compute stage "
+                                 "(use --gpu 0, optionally with --peer-device; --layer-split is not supported yet)\n");
+            return 2;
+        }
+        if (o.batch > 0) {
+            std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
+            return 2;
+        }
+        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        std::string loop_sum, loop_err;
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+                                                loop_sum, loop_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
+                     o.loop_adapter.c_str());
+    }
     // ---- --split-skip-if-fits: before any later stage loads, does CUDA0 alone hold every profiled pair?  What it
     // still has to allocate on one GPU is the whole session (the KV of every layer), the drafter and the head
     // (kDrafterMib below), the verify windows and the reserve; the prompt path borrows from the cache.  If the
@@ -6233,9 +6554,14 @@ int main(int argc, char** argv) {
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
     strata::core::MtpDrafter mtp;
 #if defined(STRATA_HAVE_DFLASH2)
-    strata::core::Dflash2Drafter df2;   // --draft dflash2 (CLI spec loop only)
+    strata::core::Dflash2Drafter df2;   // --draft dflash2 (the CLI spec loop, and Xolotl serve on one card)
     bool use_df2 = false;
+#else
+    constexpr bool use_df2 = false;     // no DFlash2 kernels in this build (Metal, SYCL)
 #endif
+    // the MTP layer is loaded only when DFlash2 does not draft (it never drafts beside it): --mtp DIR stays on the command
+    // line as DFlash2's draft_vocab.bin source and as the fallback when DFlash2 cannot load (batch, pipeline, no pack, OOM)
+    bool mtp_loaded = false;
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
     static const strata::core::ModelGeometry draft_geometry{};
@@ -6264,6 +6590,12 @@ int main(int argc, char** argv) {
             mtp.enable_cell_floor(kc.wants_cell_floor(ke, !o.mtp.empty() && o.spec >= 2));
         }
     }
+#if defined(STRATA_HAVE_DFLASH2)
+    // #173: without --mtp the drafter block below never runs - say so instead of serving with no drafter at all
+    if (o.draft == "dflash2" && (o.mtp.empty() || o.spec < 2))
+        std::fprintf(stderr, "strata generate: --draft dflash2 is off: it needs --mtp (the fallback drafter) and --spec 2 or more; "
+                             "no drafter runs\n");
+#endif
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
             std::fprintf(stderr, "strata generate: --mtp is ignored without --spec T (T >= 2)\n");
@@ -6281,22 +6613,34 @@ int main(int argc, char** argv) {
         // the next window's drafts), and the round/step graphs carry the forcing kernel
         const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : o.spec;
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
-        if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
-        mtp.set_ple_session(&ss);
+        // DFlash2's draft head is sized from draft_vocab.bin before any MTP load (the VRAM planner asks mtp.bind_bytes)
+        if (!o.mtp.empty()) mtp.set_draft_vocab(o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
         if (o.draft == "dflash2") {
             const char* why = o.mtp.empty() ? "it needs --mtp (the fallback) and --spec 2 or more"
                               : !native_pack ? "it needs a native pack"
-                              : multi_gpu || o.batch > 0 || o.serve ? "it is for one card and the CLI run (not --serve, --batch or a layer split) in this build"
+                              : o.batch > 0 ? "it is for one request at a time (not --batch) in this build"
+                              : multi_gpu && !o.serve ? "the CLI run keeps it on one card (a layer split drafts with it in --serve)"
+                              : multi_gpu && o.pipeline_windows > 0 ? "a layer split with --pipeline-windows has no tap gather"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
-                if (df2.load(o.draft_model, 0, err)) {
+                // Xolotl serve: a ring wider than the 2048-row window keeps a conversation's rows across the rollback to the start
+                // of the reply that the next turn of a chat or an agent makes (XOLOTL_DF2_RING slots; default window + 16384,
+                // capped at 256 MiB of ring for packs with many K/V heads)
+                if (o.serve) {
+                    const char* rs = std::getenv("XOLOTL_DF2_RING");
+                    df2.set_ring_slots(rs != nullptr && rs[0] != '\0' ? std::max(2064, std::atoi(rs)) : -1);
+                }
+                // Xolotl layer split: the drafter sits on the LAST stage's card (the head rows and the draft layer's embedding
+                // path are there); the earlier stages' taps cross to it after each window, a few KB per row
+                df2.set_head_q4(!o.draft_q4.empty());   // --draft-q4: before bind
+                if (df2.load(o.draft_model, multi_gpu && last_st != nullptr ? last_st->dev : 0, err)) {
                     use_df2 = true;
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
                     // agent prompts); a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
                     // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
                     cudaDeviceProp dp{};
-                    if (cudaGetDeviceProperties(&dp, 0) == cudaSuccess) {
+                    if (cudaGetDeviceProperties(&dp, df2.device()) == cudaSuccess) {
 #if defined(STRATA_USE_HIP)
                         const bool uma = strata::kernels::gfx_arch_is_gfx1151(dp.gcnArchName);
 #else
@@ -6329,6 +6673,13 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+        if (!o.mtp.empty() && !use_df2) {
+            if (!mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
+            mtp.set_ple_session(&ss);
+            mtp_loaded = true;
+        } else if (use_df2) {
+            std::fprintf(stderr, "strata generate: --draft dflash2: the MTP layer is not loaded (DFlash2 drafts every window; --mtp is its draft vocabulary)\n");
+        }
         if (batch_mtp) {
             // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
             // LAST stage's slot-b session (bslot_ss.back(): stage 0's on one GPU): it borrows that session's context
@@ -6396,6 +6747,7 @@ int main(int argc, char** argv) {
                         : o.short_read > 0 ? "it needs --short-read 0"
                         : o.expert_cache != 1 && o.expert_cache >= 0 ? "it needs --expert-cache 1 or auto"
                         : o.mtp.empty() ? "it needs --mtp"
+                        : !mtp_loaded ? "it needs the MTP layer, which --draft dflash2 does not load"
                         : !native_head.loaded() ? "it needs the native output head"
                         : nullptr;
         if (why != nullptr) {
@@ -6521,7 +6873,13 @@ int main(int argc, char** argv) {
     }
     strata::core::ArenaExpertSource arena_src;
     strata::core::ExpertSource* srcp = nullptr;
-    if (o.mmap_experts) {
+    if (exl3_mode) {
+        // No FileExpertSource / ArenaExpertSource: the pack has no experts.bin and no native_experts.txt, and the
+        // experts live in experts.exl3, uploaded straight into the ExpertCache below.  srcp stays null; every site
+        // that needs it is refused or guarded (see the EXL3 validation block above).
+        std::fprintf(stderr, "strata generate: EXL3: experts come from %s/experts.exl3, no expert source is opened\n",
+                     o.exl3_dir.c_str());
+    } else if (o.mmap_experts) {
         // FileExpertSource maps the pack's experts.bin: a canonical pack has it; a native (IQ) pack has it when
         // built with `tools/iq_pack.py --experts-bin` (the per-layer blob sizes of its layout, PR #121).  The low-RAM
         // mode: the experts come from the file through the OS cache instead of a pinned copy in RAM, for a PC whose
@@ -6673,10 +7031,10 @@ int main(int argc, char** argv) {
                         cap_bytes = (uint64_t) o.expert_cache * nibble_max_slot_bytes();
                     } else {
                         const int64_t pf_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
-                        int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
+                        int64_t mtp_b = (mtp_loaded && native_head.loaded())
                                             ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
 #if defined(STRATA_HAVE_DFLASH2)
-                        if (use_df2 && native_head.loaded()) mtp_b += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits
+                        if (use_df2 && native_head.loaded()) mtp_b += ((int64_t) mtp.bind_bytes(o.draft_q4.empty() ? native_head.row_bytes() : (uint64_t) (df2.n_embd() / 32) * 18, n_vocab) + (48 << 20));   // DFlash2's own draft head and logits
 #endif
                         if (stages.empty())
                             for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
@@ -6915,15 +7273,15 @@ int main(int argc, char** argv) {
         const int64_t prefill_mib = owned_prefill_mib();
         // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
         // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
-        int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
+        int64_t mtp_bind = (mtp_loaded && native_head.loaded())
                                ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
-                               : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
+                               : (mtp_loaded && mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
         // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
         if (stages.empty())
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits, bound after this
+        if (use_df2 && native_head.loaded()) mtp_bind += ((int64_t) mtp.bind_bytes(o.draft_q4.empty() ? native_head.row_bytes() : (uint64_t) (df2.n_embd() / 32) * 18, n_vocab) + (48 << 20));   // DFlash2's own draft head and logits, bound after this
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
@@ -7051,7 +7409,50 @@ int main(int argc, char** argv) {
     // blobs, and the quota is however many copies of every layer fit in it.
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
-    if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
+    std::vector<char> exl3_vram;            // RAM tier: pair index -> in VRAM
+    bool exl3_tiered = false;
+    std::vector<uint64_t> exl3_host_ptr;    // RAM tier: pair index -> device address of its host blob (0 = VRAM)
+    std::vector<uint64_t> exl3_slot_off;    // the cache's slot offsets + one virtual slot per RAM-tier pair
+    std::vector<int32_t> exl3_virt;         // RAM tier: (l * n_expert + e) -> virtual slot (kNotResident = none)
+    if (exl3_mode) {
+        // All 10,240 (layer, expert) pairs resident: one slot per pair, in table order, each the blob's own size
+        // (the table's `bytes`: the gate/up/down records padded to 256 B).  Pair i is admitted into slot i, so
+        // slot_of(l, e) is that pair's index and the verify plan's per-slot offsets line up.
+        // RAM tier (12 Dec 2026): XOLOTL_EXL3_EXPERT_GIB=<GiB> keeps only that much of the experts in VRAM, hottest first
+        // by --expert-profile (then table order); the rest stay in pinned host RAM, read by the kernels over PCIe.
+        exl3_vram.assign(exl3_model.expert_pairs(), 1);
+        if (const char* v = std::getenv("XOLOTL_EXL3_EXPERT_GIB"); v != nullptr && std::atof(v) > 0.0) {
+            const uint64_t budget = (uint64_t) (std::atof(v) * 1073741824.0);
+            const auto& pairs = exl3_model.experts();
+            std::vector<int64_t> pidx((size_t) (g.n_layers * g.n_expert), -1);
+            for (size_t i = 0; i < pairs.size(); ++i) pidx[(size_t) (pairs[i].layer * g.n_expert + pairs[i].expert)] = (int64_t) i;
+            std::vector<int64_t> order;
+            std::vector<char> seen(pairs.size(), 0);
+            for (const auto& pr : profile) {
+                const int64_t i = pidx[(size_t) ((int64_t) pr.first * g.n_expert + pr.second)];
+                if (i >= 0 && !seen[(size_t) i]) { seen[(size_t) i] = 1; order.push_back(i); }
+            }
+            for (size_t i = 0; i < pairs.size(); ++i) if (!seen[i]) order.push_back((int64_t) i);
+            std::fill(exl3_vram.begin(), exl3_vram.end(), 0);
+            uint64_t used = 0;
+            for (const int64_t i : order) {
+                const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) pairs[(size_t) i].bytes, slot_guard);
+                if (used + b > budget) continue;
+                used += b;
+                exl3_vram[(size_t) i] = 1;
+            }
+            exl3_tiered = true;
+            std::fprintf(stderr, "strata generate: EXL3 RAM tier: %.2f GiB of experts in VRAM (%s), the rest in pinned RAM over PCIe\n",
+                         (double) used / 1073741824.0, profile.empty() ? "table order: no --expert-profile" : "hottest first");
+        }
+        if (exl3_tiered) exl3_model.expert_slot_sizes(sized_slots, exl3_vram);
+        else exl3_model.expert_slot_sizes(sized_slots);
+        o.expert_cache = (int) sized_slots.size();
+        uint64_t total = 0;
+        for (const int64_t s : sized_slots) total += strata::core::ExpertCache::slot_stride(s, slot_guard);
+        std::fprintf(stderr, "strata generate: EXL3: %d expert slots, one per pair, %.2f GiB of VRAM\n", o.expert_cache,
+                     (double) total / 1073741824.0);
+    } else if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
         const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
@@ -7241,6 +7642,45 @@ int main(int argc, char** argv) {
                      (long long) xcache.slots(), xcache.gib());
         mem_mark("opening the expert cache");
         xcache.set_per_layer_admission(o.expert_cache_per_layer);
+        if (exl3_mode) {
+            // The one VRAM copy of experts.exl3: admit every pair (slot i <- pair i), read each blob chunked and
+            // fill its slot, then publish the per-record device pointers into that slot.
+            const auto fill_t0 = std::chrono::steady_clock::now();
+            if (!(exl3_tiered ? exl3_model.upload_experts_tiered(xcache, exl3_vram, exl3_host_ptr, err)
+                              : exl3_model.upload_experts(xcache, err))) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+            if (exl3_tiered) {
+                // virtual slots: slot id xcache.slots() + k for the k-th RAM-tier pair; its offset is taken against the cache
+                // base modulo 2^64, so the plan kernels' cache_base + slot_off[slot] lands on the mapped host blob
+                const int64_t ns = xcache.slots();
+                const uint64_t* so = xcache.slot_offsets();
+                const uint64_t base = (uint64_t) (uintptr_t) xcache.device_slot(0);
+                exl3_slot_off.assign((size_t) ns, 0);
+                for (int64_t i = 0; i < ns; ++i) exl3_slot_off[(size_t) i] = so != nullptr ? so[i] : 0;
+                exl3_virt.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
+                const auto& pairs = exl3_model.experts();
+                for (size_t i = 0; i < pairs.size(); ++i) {
+                    if (exl3_host_ptr[i] == 0) continue;
+                    exl3_virt[(size_t) (pairs[i].layer * g.n_expert + pairs[i].expert)] = (int32_t) exl3_slot_off.size();
+                    exl3_slot_off.push_back(exl3_host_ptr[i] - base);
+                }
+                exl3_slot_off.push_back(0);   // one past the end, as slot_offsets() has
+            }
+            strata::core::exl3ops::set_model(&exl3_model, (int) g.n_expert);   // the prompt path's expert records
+            int64_t resident = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    resident += xcache.slot_of(l, e) >= 0 ? 1 : 0;
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            std::fprintf(stderr, "strata generate: EXL3: %lld / %lld expert pairs resident in %.1f s; VRAM %.2f GiB "
+                                 "free of %.2f GiB after the upload\n", (long long) resident,
+                         (long long) (g.n_layers * g.n_expert),
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count(),
+                         (double) fb / 1073741824.0, (double) tb / 1073741824.0);
+        }
         // Round 328 warned here that the GPU hit path was wrong (tokens diverged from a cache-off run from
         // token 0). That fault was fixed long since (native_expert_parity, expert_parity, the grouped kernels'
         // tests), and the warning outlived it (issue #23). What remains is rounding: a GPU expert and the CPU's
@@ -7401,7 +7841,14 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         // the drafter and the head are already allocated by now (they load above, before this), so what is left
         // to hold back is the windows - and `free_b` has already lost the drafter.
-        const int64_t room = stage_room(st.dev, true, false);
+        int64_t room = stage_room(st.dev, true, false);
+#if defined(STRATA_HAVE_DFLASH2)
+        // Xolotl #173: --draft dflash2 binds its own draft head and logits on the last stage when serve starts, after
+        // this cache (as on one card, see mtp_bind above).  Unreserved, the cache took that room, the bind failed ("the
+        // draft vocabulary's head rows do not fit"), the pack stayed allocated and the KV stream then ran out of memory.
+        if (use_df2 && &st == last_st && st.head.loaded())
+            room = std::max<int64_t>(0, room - ((int64_t) mtp.bind_bytes(st.head.row_bytes(), n_vocab) + (48 << 20)));
+#endif
         const strata::core::OnDevice on(st.dev);
         {
             size_t fb = 0, tb = 0;
@@ -7780,7 +8227,8 @@ int main(int argc, char** argv) {
         drive.d.cache_stream = main_cs;
         drive.d.cache_base = (const uint8_t*) xcache.device_slot(0);
         drive.d.cache_blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
-        drive.d.cache_slot_off = xcache.slot_offsets();
+        drive.d.cache_slot_off = exl3_tiered ? exl3_slot_off.data() : xcache.slot_offsets();
+        drive.d.exl3 = exl3_mode;
         drive.d.hit_scratch = hit_scratch;
         drive.d.parts_out = d_parts;
         drive.d.hit_out = d_hit_out;
@@ -7926,10 +8374,12 @@ int main(int argc, char** argv) {
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "strata generate: session is up (engine %s)\n", STRATA_VERSION);
     auto run_head = [&](void* stream) -> bool {
-        if (!native_head.loaded())
-            return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
-        return strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
-               native_head.run(ss.block.mixed, d_logits, stream, err);
+        const bool ok = !native_head.loaded()
+            ? strata::core::lm_head(wt, g, ss.block, d_logits, stream, err)
+            : strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
+              native_head.run(ss.block.mixed, d_logits, stream, err);
+        if (ok) strata::kernels::head_lora_rows(ss.block.mixed, (int) g.n_embd, d_logits, (int) n_vocab, 1, stream);
+        return ok;
     };
     float* d_emb = nullptr;
     if (cudaMalloc(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {
@@ -8331,14 +8781,16 @@ int main(int argc, char** argv) {
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
     strata::core::TokenHits thits;
-    const bool graph_hits = hit_fn != nullptr && !profile.empty() && !o.no_pool;
+    // EXL3: every pair is resident, so the static residency table is built even without a profile.
+    const bool graph_hits = hit_fn != nullptr && (!profile.empty() || exl3_mode) && !o.no_pool;
     if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr) {
         host_res.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
         int64_t resident = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const int st = multi_gpu ? stage_of(l) : 0;
-                const int32_t slot = st > 0 ? stages[(size_t) st - 1]->cache.slot_of(l, e) : xcache.slot_of(l, e);
+                int32_t slot = st > 0 ? stages[(size_t) st - 1]->cache.slot_of(l, e) : xcache.slot_of(l, e);
+                if (slot == strata::core::kNotResident && exl3_tiered) slot = exl3_virt[(size_t) (l * g.n_expert + e)];
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != strata::core::kNotResident) ++resident;
             }
@@ -8358,7 +8810,7 @@ int main(int argc, char** argv) {
             static const bool keep = std::getenv("STRATA_ARENA_RELEASE") && std::getenv("STRATA_ARENA_RELEASE")[0] == '0';
             rss_probe("before the release");
             uint64_t released = 0;
-            if (!keep)
+            if (!keep && srcp != nullptr)   // EXL3: no source (the experts are only in VRAM)
                 for (size_t i = 0; i < host_res.size(); ++i)
                     if (host_res[i] != strata::core::kNotResident)
                         released += srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
@@ -9338,7 +9790,7 @@ int main(int argc, char** argv) {
         // to the suffix/prompt-lookup drafter (DraftPolicy still picks Lookup vs plain per round) or, when
         // neither fires, plain one-token-per-round decoding - slower, never wrong: the verify window still
         // confirms every emitted token against the real model regardless of where the draft came from.
-        const bool use_mtp = !o.mtp.empty();
+        const bool use_mtp = mtp_loaded;   // --draft dflash2 leaves the MTP layer unloaded (spec_active below)
         // STRATA_PREFILL_HELPER_SOURCE (opt-in): the prompt path may take a blob a helper's VRAM cache already
         // holds from that cache instead of reading the files again.  The helpers are idle while a prompt is read
         // (the serve path is serial: no batch slots), so the copy needs no ordering against their kernel streams.
@@ -9982,8 +10434,8 @@ int main(int argc, char** argv) {
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;
-        vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
-        vh.n_slots = xcache.slots();
+        vh.slot_off = exl3_tiered ? exl3_slot_off.data() : xcache.slot_offsets();   // E-6: the device plan's pointers
+        vh.n_slots = exl3_tiered ? (int64_t) exl3_slot_off.size() - 1 : xcache.slots();
         // Layer split: `ver` runs layers [0, K1) and hands its residual to the next stage's verifier, and so on; the
         // last runs the head.  The hand-offs are mapped pinned memory, portable: a stage on another GPU reads it.
         // (--split-device 0: the second stage on this GPU, sharing its weights, session and cache - the A/B.)
@@ -10084,6 +10536,9 @@ int main(int argc, char** argv) {
             for (int st = 1; st < n_stages; ++st) {
                 bool ok_s = false;
                 if (split_same) {
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (use_df2 && !pipe) ver_same.set_taps(df2.tap_layers(), o.draft_tap_block);   // Xolotl: this stage's own taps
+#endif
                     ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
@@ -10101,6 +10556,9 @@ int main(int argc, char** argv) {
                     if (batch_mtp) gs.ver.set_batch_graph_limit(64);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (use_df2 && !pipe) gs.ver.set_taps(df2.tap_layers(), o.draft_tap_block);   // Xolotl: this stage's own taps
+#endif
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
@@ -10177,18 +10635,177 @@ int main(int argc, char** argv) {
             // the setters reach the later stages; the pipeline never chains run/commit
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
+        // --abl-capture: the record stream, "ab" so runs accumulate.  Opened before ver.init, which allocates the
+        // staging the captured window graphs copy into; closed when the serve loop ends.
+        std::FILE* abl_file = nullptr;
+        if (!o.abl_capture.empty()) {
+            abl_file = std::fopen(o.abl_capture.c_str(), "ab");
+            if (abl_file == nullptr) {
+                std::fprintf(stderr, "strata serve: cannot write --abl-capture %s\n", o.abl_capture.c_str());
+                return 1;
+            }
+            ver.set_abl_capture(abl_file);
+            std::fprintf(stderr, "strata serve: --abl-capture %s: one f32 [n_layers][2][n_embd] record per request\n",
+                         o.abl_capture.c_str());
+        }
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+#if defined(STRATA_HAVE_DFLASH2)
+        // Xolotl: DFlash2 in serve (one card): the verifier keeps the pack's taps of every window row
+        if (use_df2) {
+            if (o.draft_tap_block && strata::core::tap_plan::usable_count(df2.tap_layers(), (int) g.n_layers) != (int) df2.tap_layers().size()) {
+                std::fprintf(stderr, "xolotl serve: --draft-tap block-input: %s names a target layer with no layer after it\n", o.draft_model.c_str());
+                return 1;
+            }
+            ver.set_taps(df2.tap_layers(), o.draft_tap_block);
+        }
+#endif
+        // EXL3: the MTP layer's draft head from the lm_head record (Q8_0 effective rows; its draft-vocabulary rows are gathered at
+        // bind, then the full table is released - the object stays alive for the subset's bookkeeping)
+        strata::core::NativeHead exl3_mhead;
+        const bool exl3_mtp = use_mtp && exl3_mode && !native_head.loaded() && !prefill_head_alias_bound && last_st == nullptr;
+        if (exl3_mtp && !exl3_draft_head(wt, exl3_mhead, err)) {
+            std::fprintf(stderr, "strata serve: --mtp: %s\n", err.c_str());
+            return 1;
+        }
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
-            (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
+            (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt,
+                                  exl3_mtp ? &exl3_mhead : last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
+        if (exl3_mtp) exl3_mhead.unload();
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
+#if defined(STRATA_HAVE_DFLASH2)
+        // Xolotl layer split: every stage keeps its own taps and the window's rows are gathered onto the drafter's card
+        const bool df2_split = n_stages > 1;
+        if (use_df2 && pipe) {
+            std::fprintf(stderr, "xolotl serve: --draft dflash2: a layer split with --pipeline-windows has no tap gather; no drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it)\n");
+            use_df2 = false;
+        }
+        if (use_df2 && !(df2_split ? ver.tapping_chain() : ver.tapping())) {
+            std::fprintf(stderr, "xolotl serve: --draft dflash2: the verifier keeps no taps here; no drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it)\n");
+            use_df2 = false;
+        }
+        strata::core::NativeHead exl3_dhead;   // EXL3: the draft head's source rows, released after the bind
+        if (use_df2 && exl3_mode && !exl3_draft_head(wt, exl3_dhead, err)) {
+            std::fprintf(stderr, "xolotl serve: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+            use_df2 = false;
+        }
+        if (use_df2 && (!df2.bind(last_st != nullptr ? last_st->wt : wt,
+                                  exl3_mode ? &exl3_dhead : last_st != nullptr ? &last_st->head : &native_head,
+                                  o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err) ||
+                        !df2.prepare(df2_split ? df2.landing() : ver.tap_dev(), err))) {
+            std::fprintf(stderr, "xolotl serve: --draft dflash2: %s; no drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it)\n", err.c_str());
+            use_df2 = false;
+        }
+        if (use_df2)
+            std::fprintf(stderr, "xolotl serve: DFlash2 drafter on (%s, %s taps, ring %d rows%s), the MTP layer not loaded\n",
+                         o.draft_model.c_str(), o.draft_tap_block ? "block-input" : "output", df2.ring_slots(),
+                         df2_split ? (", on the last stage's card CUDA" + std::to_string(df2.device()) + ", the other stages' taps gathered onto it").c_str() : "");
+        if (use_df2 && mtp_loaded && strata::spec::drafter_switch_enabled())
+            std::fprintf(stderr, "xolotl serve: STRATA_DRAFT_SWITCH=1: each conversation drafts with DFlash2 or the MTP head, "
+                                 "whichever has measured the higher acceptance there\n");
+#else
+        constexpr bool df2_split = false;
+#endif
+        // Xolotl: the taps of a window's rows row0 .. row0 + rows - 1 where the drafter reads them: the verifier's own buffer on one
+        // card; on a layer split every stage's share, gathered into the drafter's landing (from row 0). Null on an error (in `e`).
+        auto df2_win_taps = [&](int row0, int rows, std::string& e) -> const float* {
+#if defined(STRATA_HAVE_DFLASH2)
+            if (!df2_split) return ver.tap_dev() + (size_t) row0 * (size_t) ver.tap_total() * (size_t) g.n_embd;
+            return ver.gather_taps(df2.landing(), df2.device(), row0, rows, 0, df2.stream(), e) ? df2.landing() : nullptr;
+#else
+            (void) row0; (void) rows; e = "no DFlash2 in this build"; return nullptr;
+#endif
+        };
+        // Xolotl: a window's committed rows 0 .. rows - 1 (positions pos0 ...) into the drafter's ring, at most kRows per gather
+        auto df2_feed = [&](int rows, int64_t pos0, std::string& e) -> bool {
+#if defined(STRATA_HAVE_DFLASH2)
+            for (int r0 = 0; r0 < rows; r0 += strata::core::Dflash2Drafter::kRows) {
+                const int m = std::min(rows - r0, strata::core::Dflash2Drafter::kRows);
+                const float* tp = df2_win_taps(r0, m, e);
+                if (tp == nullptr || !df2.context(tp, m, pos0 + r0, e)) return false;
+            }
+            return true;
+#else
+            (void) rows; (void) pos0; e = "no DFlash2 in this build"; return false;
+#endif
+        };
+        // Xolotl layer split, prompt taps: every stage's prefill taps its own layers into one landing on the drafter's card
+        // ([2048][taps][n_embd], indexed from the request's first tapped position, each stage at its slot range); the rows go
+        // to the drafter in position order once every stage that owns a tap has reached them (the stages run on their own
+        // threads, one chunk behind each other).
+        struct Df2PromptLand {
+            std::mutex mu;
+            float* buf = nullptr;
+            int64_t first = 0, flushed = 0;
+            std::vector<int64_t> reached;
+        };
+        Df2PromptLand df2_pl;
+        auto df2_prompt_taps_begin = [&](int64_t first) -> bool {
+#if defined(STRATA_HAVE_DFLASH2)
+            const int nl = (int) g.n_layers;
+            const int nt = strata::core::tap_plan::usable_count(df2.tap_layers(), nl);
+            const size_t row = (size_t) nt * (size_t) g.n_embd;
+            if (df2_pl.buf == nullptr) {
+                const strata::core::OnDevice on(df2.device());
+                if (cudaMalloc((void**) &df2_pl.buf, (size_t) 2048 * row * sizeof(float)) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    df2_pl.buf = nullptr;
+                    for (int k = 0; k < n_stages; ++k) (k == 0 ? sp : stages[(size_t) k - 1]->sp).clear_taps();
+                    return false;
+                }
+            }
+            df2_pl.first = df2_pl.flushed = first;
+            df2_pl.reached.assign((size_t) n_stages, first);
+            for (int k = 0; k < n_stages; ++k) {
+                strata::prefill::Prefill& psp = k == 0 ? sp : stages[(size_t) k - 1]->sp;
+                const int lb = k == 0 ? 0 : (int) split_at[(size_t) k - 1];
+                const int le = k + 1 < n_stages ? (int) split_at[(size_t) k] : nl;
+                const std::vector<int> mine = strata::core::tap_plan::layers_in(df2.tap_layers(), o.draft_tap_block, lb, le, nl);
+                if (mine.empty()) {
+                    psp.clear_taps();
+                    df2_pl.reached[(size_t) k] = INT64_MAX;
+                    continue;
+                }
+                psp.set_taps(mine, first, 2048, o.draft_tap_block);
+                const int s0 = strata::core::tap_plan::slot0(df2.tap_layers(), o.draft_tap_block, lb, nl);
+                const size_t nv = mine.size() * (size_t) g.n_embd;
+                const int dev_k = k == 0 ? 0 : stages[(size_t) k - 1]->dev;
+                psp.on_taps = [&, k, s0, nv, dev_k, row](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                    std::lock_guard<std::mutex> lk(df2_pl.mu);
+                    if (pos0 < df2_pl.first || pos0 + rows - df2_pl.first > 2048) { e = "dflash2: a prompt tap row outside the landing"; return false; }
+                    float* dst = df2_pl.buf + (size_t) (pos0 - df2_pl.first) * row + (size_t) s0 * (size_t) g.n_embd;
+                    cudaError_t ce = cudaSuccess;
+                    if (dev_k == df2.device())
+                        ce = cudaMemcpy2D(dst, row * sizeof(float), taps, nv * sizeof(float), nv * sizeof(float), (size_t) rows, cudaMemcpyDeviceToDevice);
+                    else
+                        for (int64_t r = 0; r < rows && ce == cudaSuccess; ++r)
+                            ce = cudaMemcpyPeer(dst + (size_t) r * row, df2.device(), taps + (size_t) r * nv, dev_k, nv * sizeof(float));
+                    if (ce != cudaSuccess) {
+                        e = std::string("dflash2: the prompt tap copy to the drafter's card: ") + cudaGetErrorString(ce);
+                        return false;
+                    }
+                    df2_pl.reached[(size_t) k] = pos0 + rows;
+                    const int64_t m = *std::min_element(df2_pl.reached.begin(), df2_pl.reached.end());
+                    if (m > df2_pl.flushed && m != INT64_MAX) {
+                        if (!df2.context(df2_pl.buf + (size_t) (df2_pl.flushed - df2_pl.first) * row, m - df2_pl.flushed, df2_pl.flushed, e)) return false;
+                        df2_pl.flushed = m;
+                    }
+                    return true;
+                };
+            }
+            return true;
+#else
+            (void) first; return false;
+#endif
+        };
+        std::vector<int64_t> df2_tokens;   // Xolotl: the token history whose rows the DFlash2 ring holds (the last session)
         auto free_slot_mtp_rows = [](float* p) { if (p != nullptr) (void) cudaFree(p); };
         std::vector<std::unique_ptr<float, decltype(free_slot_mtp_rows)>> slot_mtp_rows;
         if (batch_mtp) {
@@ -12565,6 +13182,7 @@ int main(int argc, char** argv) {
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
+        strata::spec::DrafterChoice draft_choice;   // STRATA_DRAFT_SWITCH=1: DFlash2 or the MTP head, per conversation
         const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
@@ -12580,6 +13198,11 @@ int main(int argc, char** argv) {
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
+        // a video chunk's run (Qwen3-VL / Qwen4 native video: "<t seconds><|vision_start|><|video_pad|>...<|vision_end|>"
+        // per 2-frame chunk): placed exactly like a picture (the reference splits video_grid_thw into t = 1 grids), and the
+        // PLE hash reads the video id there, as the reference's ple_input_ids = input_ids does
+        constexpr int64_t kVideoPad = 248057;
+        auto is_vis_pad = [&](int64_t t) { return t == kImagePad || t == kVideoPad; };
         bool mrope_identity = true;
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
@@ -14036,6 +14659,8 @@ int main(int argc, char** argv) {
                 if (o.peer_device >= 1) { refuse("session files do not support --peer-device"); continue; }
                 if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
+                if (!mtp_loaded) { refuse("session files carry the MTP layer's draft K/V, and this engine runs without it (--draft dflash2 "
+                                          "leaves it unloaded); start without --draft dflash2 to use them"); continue; }
                 if (!ver.wait_commit(err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
@@ -14453,7 +15078,8 @@ int main(int argc, char** argv) {
                     int64_t p = 0, i = 0;
                     size_t k = 0;
                     while (ve.empty() && i < n) {
-                        if (ids[(size_t) i] != kImagePad && ids[(size_t) i] != kAudioPad) { put(i, p, p, p); ++p; ++i; continue; }
+                        if (!is_vis_pad(ids[(size_t) i]) && ids[(size_t) i] != kAudioPad) { put(i, p, p, p); ++p; ++i; continue; }
+                        const int64_t run_pad = ids[(size_t) i];   // this run's pad: image, video chunk or audio
                         const bool want_audio = ids[(size_t) i] == kAudioPad;   // local: an audio record, linear positions
                         if (k >= imgs.size()) { ve = "the prompt has more media than the embeddings file"; break; }
                         const Img& im = imgs[k++];
@@ -14468,7 +15094,7 @@ int main(int argc, char** argv) {
                             req_imgs.push_back({i, h});
                         }
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j)
-                            if (i + j >= n || ids[(size_t) (i + j)] != (want_audio ? kAudioPad : kImagePad))
+                            if (i + j >= n || ids[(size_t) (i + j)] != run_pad)
                                 ve = std::string(want_audio ? "an audio clip" : "image ") + std::to_string(k) + " has " +
                                      std::to_string((long long) im.n) + " rows but fewer media-pad tokens";
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
@@ -14480,7 +15106,7 @@ int main(int argc, char** argv) {
                         p += want_audio ? im.n : std::max(im.nx, im.ny);
                     }
                     if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more media than the prompt";
-                    if (ve.empty() && n > 0 && (ids[(size_t) (n - 1)] == kImagePad || ids[(size_t) (n - 1)] == kAudioPad))
+                    if (ve.empty() && n > 0 && (is_vis_pad(ids[(size_t) (n - 1)]) || ids[(size_t) (n - 1)] == kAudioPad))
                         ve = "the prompt cannot end in an image";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
@@ -15260,6 +15886,14 @@ int main(int argc, char** argv) {
             if (use_mtp && resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
             tr("request", n, geni ? 1 : 0);
             req_times = ReqTimes{};
+            // STRATA_DRAFT_SWITCH=1: this request drafts with DFlash2 or the MTP head, chosen per conversation from
+            // the acceptance each has measured (strata/spec/drafter_choice.hpp; QEngine's per-conversation switch).
+            // Off by default: DFlash2 whenever it is bound, exactly as before.
+            const bool draft_switch = strata::spec::drafter_switch_enabled();
+            const std::uint64_t conv_key = strata::spec::conversation_key(ids.data(), n);
+            bool req_df2 = use_df2;
+            if (draft_switch && use_df2 && use_mtp)
+                req_df2 = draft_choice.pick(conv_key, true, true) == strata::spec::DrafterChoice::Which::DFlash2;
             if (use_mtp) mtp.set_prompt_len(n);
             // KVA: the draft layer's first real cell for the state this request continues from (0 for a cold read - the
             // first segment raises it if KVA approximates it - and for any state no KVA read produced)
@@ -15267,6 +15901,22 @@ int main(int argc, char** argv) {
                 mtp.set_cell_floor(resume > 0 && reread_to <= 0 ? kva_floors.floor_for(ids.data(), resume) : 0);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
             conversations.limit_reuse(read_from);
+#if defined(STRATA_HAVE_DFLASH2)
+            if (req_df2) {   // Xolotl: what of the ring still matches this request's history; the prompt read taps its last 2047 rows
+                int64_t m = 0;
+                const int64_t lim = std::min<int64_t>((int64_t) df2_tokens.size(), n);
+                while (m < lim && df2_tokens[(size_t) m] == ids[(size_t) m]) ++m;
+                df2.rewind(read_from, m);
+                const int64_t tap_first = std::max<int64_t>(read_from, n - 2047);
+                if (stages.empty()) {   // one card (or --split-device 0): the prefill runs every layer and hands over whole rows
+                    sp.set_taps(strata::core::tap_plan::layers_in(df2.tap_layers(), o.draft_tap_block, 0, (int) g.n_layers, (int) g.n_layers),
+                                tap_first, 2048, o.draft_tap_block);
+                    sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
+                } else if (!df2_prompt_taps_begin(tap_first)) {
+                    std::fprintf(stderr, "xolotl serve: DFlash2: the prompt tap landing does not fit; this request drafts from its reply's rows only\n");
+                }
+            }
+#endif
             pp_total = n;
             pp_from = read_from;
             pp_reached = read_from;
@@ -15467,6 +16117,9 @@ int main(int argc, char** argv) {
                     if (logpos != nullptr && !ver.window_logprobs(nxt.data(), T, q, logpos_extra, logpos, e))
                         return false;
                     if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (req_df2 && !df2_feed((int) T, q, e)) return false;   // Xolotl: the window's rows into the drafter's ring
+#endif
                     q += T;
                     pp_reached = q;   // #471
                     pp_exact = true;
@@ -16185,7 +16838,7 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
-            const bool gated_proposal = !req_grammar.active() && use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
+            const bool gated_proposal = !req_grammar.active() && use_mtp && !req_df2 && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost, S,
                                       req_spec_min_p);
@@ -16444,6 +17097,8 @@ int main(int argc, char** argv) {
             strata::core::gated::Packet proposal; // immutable through the synchronous verifier call
             bool first_window = true;
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
+            // STRATA_SUFFIX_DEBUG: why a lookup window was or was not taken (the 8.9 %-of-windows question)
+            int64_t sfx_calls = 0, sfx_k0 = 0, sfx_disagree = 0, sfx_polno = 0;
             int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
             int64_t t2_rej[8] = {}, t2_hit[8] = {};   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
             int64_t dp_tested[8] = {}, dp_ok[8] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
@@ -16731,11 +17386,13 @@ int main(int argc, char** argv) {
                 }();
                 auto pick_lookup = [&](PW& w, const int32_t* chain0) {
                     if (o.suffix_draft <= 0 || w.seq == 0) return;
+                    ++sfx_calls;
                     const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
                     const int match = sfx.last_match();
-                    if (k <= 0 || pl_sbuf[0] != chain0[0]) return;
+                    if (k <= 0) { ++sfx_k0; return; }
+                    if (pl_sbuf[0] != chain0[0]) { ++sfx_disagree; return; }
                     const strata::spec::DraftPolicy::Pick pk = policy.choose(w.T, std::min(k, S - 1), match);
-                    if (!pk.lookup) return;
+                    if (!pk.lookup) { ++sfx_polno; return; }
                     w.T = pk.t;
                     for (int i = 1; i < w.T; ++i) {
                         w.tok[i] = pl_sbuf[(size_t) i - 1];
@@ -17205,26 +17862,39 @@ int main(int argc, char** argv) {
                     T = proposal.T; from_sfx = proposal.from_sfx;
                     if (first_window && merge_T > 0) T = merge_T;   // STRATA_ADMIT_MERGE_FIRST: the prompt's last tokens ride in this window
                 } else {
-                    T = use_mtp ? S_mtp : 1;   // no --mtp: one token a round unless a lookup draft fires
+                    // a drafter (the MTP layer, or DFlash2 with the MTP layer unloaded) fills a window; neither: one token a round
+                    // unless a lookup draft fires
+                    T = (use_mtp || req_df2) ? S_mtp : 1;
                     if (use_mtp && spec_cost && !first_window) {
                         T = std::clamp(chain_rows, 1, S_mtp);
-                    } else if (use_mtp && req_spec_min_p > 0.0) {
+                    } else if ((use_mtp || req_df2) && req_spec_min_p > 0.0) {
                         T = 1;
                         while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                     }
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (req_df2 && o.draft_conf > 0.0) {   // Xolotl: DFlash2's own confidence (the chance every draft so far holds)
+                        T = 1;
+                        double chain = 1.0;
+                        while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
+                    }
+#endif
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                     if (o.suffix_draft > 0 && !first_window) {
+                        ++sfx_calls;
                         const int k = sfx.propose(S - 1, sbuf.data());
                         sfx_match = sfx.last_match();
                         // a probabilistic window must not condition the source on the draw: the policy copy fixed at the request's start
                         // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
                         const bool probabilistic = use_mtp && mtp.prob();
-                        if (k > 0 && (probabilistic || !use_mtp || sbuf[0] == drafts[0])) {
+                        if (k <= 0) ++sfx_k0;
+                        else if (!(probabilistic || !(use_mtp || req_df2) || sbuf[0] == drafts[0])) ++sfx_disagree;
+                        else {
                             const strata::spec::DraftPolicy::Pick pk = probabilistic
                                 ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match);
                             if (pk.lookup) { T = pk.t; from_sfx = true; }
+                            else ++sfx_polno;
                         }
                     }
                 }
@@ -17432,8 +18102,11 @@ int main(int argc, char** argv) {
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
-                else if (!req_grammar.active() && use_mtp && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+                else if (!req_grammar.active() && use_mtp && !req_df2 && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
+                // --abl-capture: this request's first window only (the last prompt token alone; a merged first window
+                // captures its last row).  Cleared by the run that writes the record.
+                if (first_window && abl_file != nullptr) ver.abl_arm(T - 1);
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
@@ -17551,9 +18224,25 @@ int main(int argc, char** argv) {
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
                 generation = {};   // a skipped or failed production must not expose an older q view
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
-                const bool drafted = !use_mtp || eos || produced_n >= max_new ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
-                                               nullptr, gated_proposal ? &generation : nullptr);
+                bool drafted = false;
+#if defined(STRATA_HAVE_DFLASH2)
+                if (req_df2) {   // Xolotl: the DFlash2 block from the committed rows' taps; at the end the rows still go into its ring
+                    if (eos || produced_n >= max_new) drafted = df2_feed(a + 1, p, err);
+                    else {
+                        int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                        float pp[strata::core::Dflash2Drafter::kDrafts];
+                        const float* tp = df2_win_taps(0, a + 1, err);   // (one card: the verifier's buffer the graphs were captured on)
+                        drafted = tp != nullptr && df2.draft(tp, a + 1, p, outv[(size_t) a], dd, pp, err);
+                        for (size_t i = 0; drafted && i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
+                            drafts[i] = dd[i];
+                            dprob[i] = pp[i];
+                        }
+                    }
+                } else
+#endif
+                drafted = !use_mtp || eos || produced_n >= max_new ||
+                          mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                                    nullptr, gated_proposal ? &generation : nullptr);
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -17663,6 +18352,8 @@ int main(int argc, char** argv) {
                 }
             }
             if (drive.d.fs) std::fprintf(stderr, "strata serve: %s\n", drive.d.fs->report().c_str());
+            // Xolotl: the history the DFlash2 ring now holds (a cancelled request: none can be trusted)
+            if (req_df2) { if (!cancelled) df2_tokens.assign(consumed.begin(), consumed.end()); else df2_tokens.clear(); }
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)
@@ -17818,6 +18509,13 @@ int main(int argc, char** argv) {
                              (unsigned long long) h_stale, (unsigned long long) h_dead,
                              (unsigned long long) h_pool_full, ss.ple_prev[0], ss.ple_prev[1]);
             }
+            // STRATA_DRAFT_SWITCH=1: teach the per-conversation choice with this request's own counts.  Coarse on
+            // purpose: the drafts a request offered all came from the drafter it used (the MTP head when DFlash2 was
+            // not chosen), so accepted/offered is that drafter's rate for the conversation.
+            if (draft_switch && use_df2 && use_mtp && draft_offered > 0)
+                draft_choice.observe(conv_key, req_df2 ? strata::spec::DrafterChoice::Which::DFlash2
+                                                       : strata::spec::DrafterChoice::Which::Mtp,
+                                     (int) draft_accepted, (int) draft_offered);
             const int64_t req_hits = drive.d.cache_hits - decode_hits0;
             const int64_t req_look = (drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused) - decode_look0;
             const int64_t req_offload = drive.d.offload_entries - offload0;
@@ -18149,6 +18847,10 @@ int main(int argc, char** argv) {
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
+            if (std::getenv("STRATA_SUFFIX_DEBUG") != nullptr)
+                std::fprintf(stderr, "strata serve: suffix gate: %lld calls, %lld no match, %lld first-token disagree, "
+                                     "%lld policy no, %lld taken\n", (long long) sfx_calls, (long long) sfx_k0,
+                             (long long) sfx_disagree, (long long) sfx_polno, (long long) sfx_windows);
             if (o.lookup_chain > 0)
                 std::fprintf(stderr, "strata serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
                              (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts);
@@ -18181,6 +18883,7 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+        if (abl_file != nullptr) { std::fclose(abl_file); abl_file = nullptr; }   // --abl-capture
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_GPU_METAL)
         // the stdin reader (detached above) may still take in_mu when the server closes the pipe after QUIT; on macOS
@@ -18309,7 +19012,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
-        if (!o.mtp.empty()) {
+        if (mtp_loaded) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
@@ -18326,10 +19029,49 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            prefill.set_taps(strata::core::tap_plan::layers_in(df2.tap_layers(), o.draft_tap_block, 0, (int) g.n_layers, (int) g.n_layers),
+                             std::max<int64_t>(0, n_prompt - 2047), 2048, o.draft_tap_block);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
         }
 #endif
+        // ---- xolotl: STRATA_WSP_CAPTURE=<out.bin> + STRATA_WSP_CATS=<comma list, one cat per prompt position: 0 none,
+        // 1 think, 2 pre-</think>>: weight-space-programming capture (Concept Country's cc direction) from the prefill
+        // taps (every layer's output, the mean of the hc streams).  out.bin: int64 n_layers, n_embd, n1, n2, then
+        // f64 s1[n_layers][n_embd] (cat 1 sums), f64 s2 (cat 2 sums).  Use with --max-new 1.
+        std::vector<double> wsp_s1, wsp_s2;
+        std::vector<int8_t> wsp_cat;
+        int64_t wsp_n1 = 0, wsp_n2 = 0;
+        const char* wsp_out = std::getenv("STRATA_WSP_CAPTURE");
+        if (wsp_out != nullptr && *wsp_out) {
+            if (const char* cf = std::getenv("STRATA_WSP_CATS")) {
+                std::ifstream in(cf);
+                std::string tok;
+                while (std::getline(in, tok, ',')) wsp_cat.push_back((int8_t) std::atoi(tok.c_str()));
+            }
+            const int64_t Ly = g.n_layers, N = g.n_embd;
+            wsp_s1.assign((size_t) (Ly * N), 0.0);
+            wsp_s2.assign((size_t) (Ly * N), 0.0);
+            std::vector<int> layers((size_t) Ly);
+            for (int64_t l = 0; l < Ly; ++l) layers[(size_t) l] = (int) l;
+            const int64_t cap = o.prefill_chunk > 0 ? o.prefill_chunk : 512;
+            prefill.set_taps(layers, 0, cap);
+            prefill.on_taps = [&, Ly, N](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                std::vector<float> h((size_t) (rows * Ly * N));
+                if (cudaMemcpy(h.data(), taps, h.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { e = "wsp: tap copy"; return false; }
+                for (int64_t r = 0; r < rows; ++r) {
+                    const int64_t pos = pos0 + r;
+                    const int c = pos < (int64_t) wsp_cat.size() ? wsp_cat[(size_t) pos] : 0;
+                    if (c == 0) continue;
+                    std::vector<double>& acc = c == 2 ? wsp_s2 : wsp_s1;
+                    (c == 2 ? wsp_n2 : wsp_n1) += 1;
+                    const float* x = h.data() + (size_t) (r * Ly * N);
+                    for (int64_t k = 0; k < Ly * N; ++k) acc[(size_t) k] += x[k];
+                }
+                return true;
+            };
+            std::fprintf(stderr, "strata generate: WSP capture on (%zu position cats, %lld layers, %lld rows per chunk)\n",
+                         wsp_cat.size(), (long long) Ly, (long long) cap);
+        }
         if (!kvg_started) {   // the elastic K/V: every cell this run can reach (no loan)
             kvg_started = true;
             kvg_start(xcache.slots());
@@ -18339,6 +19081,16 @@ int main(int argc, char** argv) {
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
+        }
+        if (wsp_out != nullptr && *wsp_out) {
+            std::FILE* wf = std::fopen(wsp_out, "wb");
+            if (!wf) { std::fprintf(stderr, "strata generate: cannot write %s\n", wsp_out); return 1; }
+            const int64_t hdr[4] = {(int64_t) g.n_layers, (int64_t) g.n_embd, wsp_n1, wsp_n2};
+            std::fwrite(hdr, 8, 4, wf);
+            std::fwrite(wsp_s1.data(), 8, wsp_s1.size(), wf);
+            std::fwrite(wsp_s2.data(), 8, wsp_s2.size(), wf);
+            std::fclose(wf);
+            std::fprintf(stderr, "strata generate: WSP capture %lld think + %lld pre rows -> %s\n", (long long) wsp_n1, (long long) wsp_n2, wsp_out);
         }
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
@@ -18657,35 +19409,46 @@ int main(int argc, char** argv) {
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2 && o.draft_tap_block && strata::core::tap_plan::usable_count(df2.tap_layers(), (int) g.n_layers) != (int) df2.tap_layers().size()) {
+            std::fprintf(stderr, "xolotl: --draft-tap block-input: %s names a target layer with no layer after it; the drafter would read short tap rows\n",
+                         o.draft_model.c_str());
+            return 1;
+        }
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
-        const bool use_mtp = !o.mtp.empty();
+        const bool use_mtp = mtp_loaded;   // --draft dflash2 leaves the MTP layer unloaded
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && !ver.tapping()) {
-            std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n");
+            std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here; no drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it)\n");
             use_df2 = false;
         }
-        if (use_df2 && !df2.bind(wt, &native_head, o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err)) {
+        strata::core::NativeHead exl3_dhead;   // EXL3: the draft head's source rows, released after the bind
+        if (use_df2 && exl3_mode && !exl3_draft_head(wt, exl3_dhead, err)) {
+            std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+            use_df2 = false;
+        }
+        if (use_df2 && !df2.bind(wt, exl3_mode ? &exl3_dhead : &native_head,
+                                 o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err)) {
             std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
-                                 "to the CPU). The MTP drafts instead.\n", err.c_str());
+                                 "to the CPU). No drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it).\n", err.c_str());
             use_df2 = false;
         }
         if (use_df2 && !df2.prepare(ver.tap_dev(), err)) {
             std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
-                                 "to the CPU). The MTP drafts instead.\n", err.c_str());
+                                 "to the CPU). No drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it).\n", err.c_str());
             use_df2 = false;
         }
-        if (use_df2) std::fprintf(stderr, "strata generate: DFlash2 drafter on (%s, graphs captured in %.0f ms), the MTP layer stays as the fallback\n", o.draft_model.c_str(), df2.ms_capture);
+        if (use_df2) std::fprintf(stderr, "strata generate: DFlash2 drafter on (%s, graphs captured in %.0f ms), the MTP layer not loaded\n", o.draft_model.c_str(), df2.ms_capture);
 #endif
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
@@ -19113,7 +19876,7 @@ int main(int argc, char** argv) {
                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the
                 // lookup is taken without asking whether the MTP's first guess agrees
                 const bool probabilistic = use_mtp && mtp.prob();
-                if (k > 0 && (probabilistic || !use_mtp || sbuf[0] == drafts[0])) {
+                if (k > 0 && (probabilistic || !(use_mtp || use_df2) || sbuf[0] == drafts[0])) {
                     const strata::spec::DraftPolicy::Pick pk = probabilistic
                         ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match);
                     if (pk.lookup) { T = pk.t; from_sfx = true; }
@@ -19127,7 +19890,7 @@ int main(int argc, char** argv) {
             T = std::min(T, room);
             // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
             int chain_n = 0, cm = 0;
-            if (o.lookup_chain > 0 && use_mtp && !first_window && !from_sfx && T < room) {
+            if (o.lookup_chain > 0 && (use_mtp || use_df2) && !first_window && !from_sfx && T < room) {
                 int csrc = -1;
                 const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                 chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
@@ -19150,7 +19913,7 @@ int main(int argc, char** argv) {
             window[0] = x;
             for (int i = 1; i < T; ++i) {
                 const size_t at = produced.size() - 1 + (size_t) i;
-                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : use_mtp ? drafts[(size_t) i - 1]
+                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : (use_mtp || use_df2) ? drafts[(size_t) i - 1]
                                                     : at < oracle.size() ? (int32_t) oracle[at] : 0;
                 if (i >= T_mtp) d = cbuf[(size_t) (i - T_mtp)];
                 if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
@@ -19220,6 +19983,23 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata generate: STRATA_DUMP_FIRST_LOGITS: cannot write %s\n", fl);
                     if (f) std::fclose(f);
                 }
+            }
+            // Diagnostics (STRATA_SPEC_TOPK=PATH): the top 8 logits of every accepted row, one text line per generated
+            // position ("pos id:logit ..."), so two runs' logit drift and a flip's margin can be compared where
+            // --dump-logits cannot reach (a native pack never runs the per-token loop).  Off: no cost.
+            if (static std::FILE* topk_f = [] { const char* e = std::getenv("STRATA_SPEC_TOPK"); return e ? std::fopen(e, "w") : nullptr; }();
+                topk_f != nullptr) {
+                std::vector<float> row((size_t) ver.vocab());
+                for (int i = 0; i <= a && (int64_t) produced.size() + i < max_new; ++i) {
+                    if (!ver.copy_logits(i, row.data())) break;
+                    std::vector<int> idx(row.size());
+                    for (size_t k = 0; k < idx.size(); ++k) idx[k] = (int) k;
+                    std::partial_sort(idx.begin(), idx.begin() + 8, idx.end(), [&](int x, int y) { return row[(size_t) x] > row[(size_t) y]; });
+                    std::fprintf(topk_f, "%lld", (long long) (produced.size() + (size_t) i));
+                    for (int k = 0; k < 8; ++k) std::fprintf(topk_f, " %d:%.6f", idx[(size_t) k], row[(size_t) idx[(size_t) k]]);
+                    std::fputc('\n', topk_f);
+                }
+                std::fflush(topk_f);
             }
             // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on its own thread while the
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window

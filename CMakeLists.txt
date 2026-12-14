@@ -24,6 +24,21 @@ if(STRATA_ENABLE_SYCL)
   return()
 endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
+# Qwen4 day 0: the compiled model geometry as a build profile (include/strata/core/geometry.hpp).  The file sets
+# STRATA_GEOM_<FIELD> cache values (tools/qwen4/geometry_profile.py writes one from config.json); empty = Flash-Next.
+set(STRATA_GEOMETRY_PROFILE "" CACHE FILEPATH "a cmake/geometry/*.cmake profile: the model shape the kernels are compiled for (empty = Qwen3.8-Flash-Next)")
+if(STRATA_GEOMETRY_PROFILE)
+  include(${STRATA_GEOMETRY_PROFILE})
+  get_filename_component(_strata_geom_name ${STRATA_GEOMETRY_PROFILE} NAME_WE)
+  add_compile_definitions(STRATA_GEOMETRY_PROFILE_NAME="${_strata_geom_name}")
+  foreach(_f N_EMBD N_LAYERS QSA_INTERVAL SSM_STATE SSM_K_HEADS SSM_V_HEADS N_HEAD N_HEAD_KV HEAD_DIM N_ROT
+             IDX_Q_HEADS IDX_KEY_DIM IDX_BLOCK HC HC_LR N_EXPERT N_EXPERT_USED N_FF N_FF_SHEXP)
+    if(DEFINED STRATA_GEOM_${_f})
+      add_compile_definitions(STRATA_GEOM_${_f}=${STRATA_GEOM_${_f}})
+    endif()
+  endforeach()
+  message(STATUS "strata: geometry profile ${_strata_geom_name} (${STRATA_GEOMETRY_PROFILE})")
+endif()
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -217,6 +232,12 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
 endif()
+
+# EXL3 CPU reference (host-only, no CUDA): the trellis decoder and linear forward checked bit-exactly against
+# exllamav3 on real Ember tensors.  Build explicitly: cmake --build <dir> --target exl3_ref_check
+# (the same EXCLUDE_FROM_ALL pattern as dflash2_q4_check).  Gate: exl3_ref_check <dump dir>.
+add_executable(exl3_ref_check EXCLUDE_FROM_ALL src/core/exl3_ref_check.cpp src/core/exl3_ref.cpp)
+target_include_directories(exl3_ref_check PRIVATE include)
 
 if(STRATA_HIP_GFX906)
   if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
@@ -570,12 +591,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/s2_gemv_quads.cu
                           src/kernels/cuda/s2_gemv_fast.cu
                           src/kernels/cuda/router_top10.cu
+                          src/kernels/cuda/router_sigmoid.cu
                           src/kernels/cuda/quantize_act.cu
                           src/kernels/cuda/rope.cu
                           src/kernels/cuda/sampler.cu
                           src/kernels/cuda/s2_gemv_q8.cu
     src/kernels/cuda/s2_expert_grouped.cu
                           src/kernels/cuda/shared_expert.cu
+                          src/kernels/cuda/loop_adapter.cu
+                          src/kernels/cuda/abl_proj.cu
+                          src/kernels/cuda/lora_stack.cu
+                          src/kernels/cuda/soft_route.cu
                           src/kernels/cuda/gr.cu
                           src/kernels/cuda/gdn.cu
                           src/kernels/cuda/qsa.cu
@@ -613,10 +639,41 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
+                          src/kernels/cuda/exl3_gemv.cu   # EXL3 decode kernels (exl3-port M4a link; made by exl3_gemv_check)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})   # loop_adapter.cu: batched LoRA / mixer GEMMs
+  # exllamav3's fused decode MoE kernels for routed EXL3 experts (third_party/exllamav3/coop, MIT, turboderp; vendored
+  # 13 Dec 2026 without the torch front end, mul1 codebook only) + the Xolotl wrapper exl3::expert_coop.  CUDA only;
+  # STRATA_EXL3_COOP tells the callers it is there.
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+    file(GLOB _exl3_coop_inst ${CMAKE_CURRENT_SOURCE_DIR}/third_party/exllamav3/coop/quant/comp_units/exl3_moe_coop_inst_*.cu)
+    add_library(strata_exl3_coop STATIC src/kernels/cuda/exl3_coop.cu
+                third_party/exllamav3/coop/quant/exl3_moe_coop.cu
+                third_party/exllamav3/coop/quant/exl3_moe_coop_dp4a.cu
+                third_party/exllamav3/coop/quant/exl3_devctx.cu
+                ${_exl3_coop_inst})
+    target_include_directories(strata_exl3_coop PRIVATE include third_party/exllamav3/coop/shim)
+    target_compile_definitions(strata_exl3_coop PRIVATE EXL3_COOP_NO_TORCH=1 EXL3_COOP_MUL1_ONLY=1)
+    target_compile_options(strata_exl3_coop PRIVATE
+                           "$<$<COMPILE_LANGUAGE:CUDA>:-O3;--use_fast_math;--expt-relaxed-constexpr;-diag-suppress=177,550,20012>")
+    # Windows (issue #194): nvcc preprocesses the .cu with cl.exe, whose traditional preprocessor expands the shape splat
+    # EXL3_GEMM_FOREACH_SHAPE(X, ...) as X(1, __VA_ARGS__) with two extra empty arguments, so
+    # exl3_gemm_smem_bytes(16, 16, 128, 6, 5, bits, half_k, shmem_out_had, , ) becomes a 10-argument call (C4003 + errors).
+    # The conforming preprocessor expands the vendored header correctly; scoped to this target only.
+    if(MSVC)
+      target_compile_options(strata_exl3_coop PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>")
+    endif()
+    set_target_properties(strata_exl3_coop PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(strata_kernels PUBLIC strata_exl3_coop)
+    target_compile_definitions(strata_kernels PUBLIC STRATA_EXL3_COOP=1)
+    # exl3::expert_coop vs exl3::expert_grouped on real XQ-EXL3 expert blobs: test_ds41_exl3_coop --cache <xql3 cache dir>
+    add_executable(test_ds41_exl3_coop EXCLUDE_FROM_ALL tools/v41/engine/test_ds41_exl3_coop.cu)
+    target_include_directories(test_ds41_exl3_coop PRIVATE include)
+    target_link_libraries(test_ds41_exl3_coop PRIVATE strata_kernels)
+  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)
@@ -797,7 +854,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/qwen35.cpp src/core/expert_source.cpp src/core/remote_experts.cpp src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
-    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
+    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/exl3_model.cpp src/core/exl3_ops.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
@@ -961,6 +1018,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(dflash2_parity EXCLUDE_FROM_ALL src/core/dflash2_parity.cpp)
   target_include_directories(dflash2_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_parity PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(dflash2_q4_check EXCLUDE_FROM_ALL src/core/dflash2_q4_check.cpp)
+  target_include_directories(dflash2_q4_check PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(dflash2_q4_check PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_executable(dflash2_gemm_bench EXCLUDE_FROM_ALL src/core/dflash2_gemm_bench.cpp)
   target_include_directories(dflash2_gemm_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_gemm_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -988,6 +1048,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(strata PRIVATE delayimp)
     target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
   endif()
+  # xolotl (5 Dec 2026): the engine's Xolotl name.  `xolotl` sits next to `strata` - a symlink on Linux / macOS, a copy on
+  # Windows and on a build tree without symlinks (an exFAT / NTFS drive) - so new configs say build-xolotl/xolotl while
+  # every existing config, script and package keeps `strata`.
+  if(WIN32)
+    add_custom_command(TARGET strata POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      $<TARGET_FILE:strata> $<TARGET_FILE_DIR:strata>/xolotl${CMAKE_EXECUTABLE_SUFFIX})
+  else()
+    add_custom_command(TARGET strata POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -DTHAT=$<TARGET_FILE:strata> -DALIAS=$<TARGET_FILE_DIR:strata>/xolotl
+              -P ${CMAKE_SOURCE_DIR}/cmake/alias.cmake)
+  endif()
 
   # xolotl: xolotl-dense (see option STRATA_DENSE).  Same shape as the production build: dense_model.cpp in
   # strata_engine with STRATA_DENSE_MMQ=1 (its MMQ prompt path; set on that one file only, it is the only reader),
@@ -995,7 +1066,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_DENSE AND STRATA_ENABLE_CUDA AND STRATA_NATIVE_EXPERTS)
     target_sources(strata_engine PRIVATE src/core/dense_model.cpp)
     set_source_files_properties(src/core/dense_model.cpp PROPERTIES COMPILE_DEFINITIONS STRATA_DENSE_MMQ=1)
-    target_sources(strata_kernels PRIVATE src/kernels/cuda/dense_kernels.cu)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/dense_kernels.cu src/kernels/cuda/dense_looped.cu)
     add_executable(xolotl-dense src/program/dense_main.cpp)
     target_include_directories(xolotl-dense PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(xolotl-dense PRIVATE strata_engine strata_mmq ${_strata_gpu_runtime_target})
@@ -1006,9 +1077,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_custom_command(TARGET xolotl-dense POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
         $<TARGET_FILE:xolotl-dense> $<TARGET_FILE_DIR:xolotl-dense>/strata-dense${CMAKE_EXECUTABLE_SUFFIX})
     else()
+      # a build dir on exFAT / NTFS (fuse) has no symlinks: copy there instead of failing the build
       add_custom_command(TARGET xolotl-dense POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E rm -f $<TARGET_FILE_DIR:xolotl-dense>/strata-dense
-        COMMAND ${CMAKE_COMMAND} -E create_symlink xolotl-dense $<TARGET_FILE_DIR:xolotl-dense>/strata-dense)
+        COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/dense_alias.cmake
+        WORKING_DIRECTORY $<TARGET_FILE_DIR:xolotl-dense>)
     endif()
   endif()
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
@@ -1170,6 +1242,50 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       foreach(_t strata_dsv41_kernels strata-dsv41)
         target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/dsv41/hip_extra.h>")
       endforeach()
+    endif()
+  endif()
+
+  # Hy4 flash (Project Maya's hy4f, MIT, vendored into src/hy4f; see src/hy4f/README.md).  The sources are imported
+  # unmodified from Maya's branch hy4-flash (v1.1.66) and the four missing expert type ids are added in
+  # src/hy4f/hy4f_row_bytes.hpp (Hy4-port A1).  XOLOTL_BUILD_HY4F is ON for CUDA builds as the slice asked, but the
+  # engine target is gated on XOLOTL_HY4F_COMPAT: hy4f calls Maya's strata_kernels API and ours differs (the exact
+  # list is in reports/hy4-port-a1.md and src/hy4f/README.md - native_expert_grouped's signature, the hy4_iq_grouped /
+  # *_mmvq_grouped family, router_sigmoid, moe_mmq::run_glu/IDS_PAD).  Flip XOLOTL_HY4F_COMPAT once that adapter
+  # lands; today the A1 type table is built and tested (tests/hy4f/hy4f_row_bytes_test.cpp).
+  set(_xolotl_hy4f_default OFF)
+  if(STRATA_ENABLE_CUDA)
+    set(_xolotl_hy4f_default ON)
+  endif()
+  option(XOLOTL_BUILD_HY4F "Build Xolotl-hy4, the Hy4-flash engine (from Project Maya hy4f; binary xolotl-hy4)" ${_xolotl_hy4f_default})
+  option(XOLOTL_HY4F_COMPAT "src/hy4f compiles against Xolotl's strata_kernels API (after the adapter slice)" OFF)
+  if(XOLOTL_BUILD_HY4F AND STRATA_ENABLE_CUDA)
+    if(XOLOTL_HY4F_COMPAT)
+      set(HY4F_CUDA_ARCHITECTURES "86;89" CACHE STRING "Hy4 flash CUDA architectures (RTX 30/40 by default)")
+      add_executable(xolotl-hy4 EXCLUDE_FROM_ALL
+        src/hy4f/hy4f_main.cpp src/hy4f/hy4f_serve.cpp src/hy4f/hy4f.cu)
+      add_executable(hy4f_generate ALIAS xolotl-hy4)   # the slice's name for the same binary
+      set_target_properties(xolotl-hy4 PROPERTIES CUDA_ARCHITECTURES "${HY4F_CUDA_ARCHITECTURES}"
+                            CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON)
+      target_include_directories(xolotl-hy4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4f ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+      target_link_libraries(xolotl-hy4 PRIVATE strata_engine strata_kernels strata_kernels_cpu
+        ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
+      # (strata_mmq is defined further down: resolve it at generate time, not here)
+      target_link_libraries(xolotl-hy4 PRIVATE $<TARGET_NAME_IF_EXISTS:strata_mmq>)
+      target_compile_options(xolotl-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+      find_package(Threads REQUIRED)
+      target_link_libraries(xolotl-hy4 PRIVATE Threads::Threads)
+      # HY4F_ROUTE_RESIDENT: kd_router16's residency bias against a host reference (synthetic, GPU, no model);
+      # the same arch list and --use_fast_math as the engine, so it tests the engine's code generation
+      add_executable(hy4f_route_resident_parity EXCLUDE_FROM_ALL tests/hy4f/hy4f_route_resident_parity.cu)
+      set_target_properties(hy4f_route_resident_parity PROPERTIES CUDA_ARCHITECTURES "${HY4F_CUDA_ARCHITECTURES}")
+      target_include_directories(hy4f_route_resident_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4f ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+      target_compile_options(hy4f_route_resident_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+      add_test(NAME hy4f_route_resident_parity COMMAND hy4f_route_resident_parity)
+    else()
+      message(STATUS "XOLOTL_BUILD_HY4F: src/hy4f vendored (Maya v1.1.66, MIT); the engine binary is gated on "
+                     "XOLOTL_HY4F_COMPAT (see reports/hy4-port-a1.md).  A1's type table is built and tested.")
     endif()
   endif()
 
@@ -1619,6 +1735,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME route_resident_parity COMMAND route_resident_parity)
   set_tests_properties(route_resident_parity PROPERTIES TIMEOUT 120)
 
+  add_executable(router_sigmoid_parity src/kernels/router_sigmoid_parity.cpp)
+  target_include_directories(router_sigmoid_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(router_sigmoid_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME router_sigmoid_parity COMMAND router_sigmoid_parity --selftest)
   add_executable(router_top10_parity src/kernels/router_top10_parity.cpp)
   target_include_directories(router_top10_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(router_top10_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1915,6 +2035,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(draft_policy_test src/spec/draft_policy_test.cpp)
   target_link_libraries(draft_policy_test PRIVATE strata_spec)
   add_test(NAME draft_policy_test COMMAND draft_policy_test)
+  add_executable(drafter_choice_test src/spec/drafter_choice_test.cpp)   # header-only: the choice policy
+  target_include_directories(drafter_choice_test PRIVATE include)
+  add_test(NAME drafter_choice_test COMMAND drafter_choice_test)
   add_executable(spec_start_test src/spec/spec_start_test.cpp)
   target_include_directories(spec_start_test PRIVATE include)
   add_test(NAME spec_start_test COMMAND spec_start_test)
@@ -2222,6 +2345,16 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)
     target_link_libraries(dequant_q5_1_test PRIVATE strata_artifact ggml-base)
     add_test(NAME dequant_q5_1_test COMMAND dequant_q5_1_test)
+    # Hy4-port A1: the vendored Hy4 type table (src/hy4f/hy4f_row_bytes.hpp) against ggml's own
+    # ggml_row_size/ggml_blck_size for every type the loader names, including the four A1 added
+    # (IQ1_S 19, IQ4_NL 20, IQ4_XS 23, IQ1_M 29).  CPU only: no GPU, no model.
+    if(TARGET ggml-base)
+      add_executable(hy4f_row_bytes_test tests/hy4f/hy4f_row_bytes_test.cpp)
+      target_include_directories(hy4f_row_bytes_test PRIVATE
+                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4f ${STRATA_GGML_DIR}/ggml/include)
+      target_link_libraries(hy4f_row_bytes_test PRIVATE ggml-base)
+      add_test(NAME hy4f_row_bytes_test COMMAND hy4f_row_bytes_test)
+    endif()
   endif()
   # the x86 kernels' parity programs and benches (to the matching endif below): not on arm64, which has none of those kernels
   if(STRATA_CPU_X86)
@@ -2320,6 +2453,14 @@ if(STRATA_NATIVE_EXPERTS)
                  -DOUT=${CMAKE_BINARY_DIR}/ggml-tq-overlay-test -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ggml_tq_overlay_test.cmake)
       endif()
     endif()
+  endif()
+  # the pinned ggml (FetchContent; STRATA_GGML_DIR then points at it) has the pair-trellis MMQ instances itself
+  # (mmq-instance-tqp5-7.cu, mmq.cu case TQP5) but not the APR tqk6 one the branch above keys on: without this its TQP
+  # layers (ERNIE XQT-93, DS4.1 TQP experts) stayed on MMVQ for prompts ("run_chunk: layer N stays on MMVQ")
+  if(NOT _strata_mmq_tqp AND STRATA_GGML_DIR
+     AND EXISTS "${STRATA_GGML_DIR}/ggml/src/ggml-cuda/template-instances/mmq-instance-tqp5.cu")
+    list(APPEND _strata_mmq_types tqp5 tqp6 tqp7)
+    set(_strata_mmq_tqp ON)
   endif()
   # #296: OrcaRouter Q4_K_S's Q5_0 experts (Q4_K and Q5_1 come with STRATA_MMQ_KQUANTS on CUDA, S5's branch)
   if(STRATA_ORCA_Q4KS_MMQ)
@@ -3173,4 +3314,10 @@ if(STRATA_DENSE AND TARGET ggml-cuda AND TARGET strata_kernels)
   target_compile_definitions(xolotl-inkling-dspark PRIVATE XOLOTL_DSPARK_TOOL=1)
   target_include_directories(xolotl-inkling-dspark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(xolotl-inkling-dspark PRIVATE strata_kernels ggml ggml-cuda ggml-cpu ggml-base ${_strata_gpu_runtime_target})
+endif()
+
+if(CMAKE_CUDA_COMPILER_LOADED)
+  # EXL3 GPU kernels (src/kernels/cuda/exl3_gemv.cu) vs the host oracle on the same dumps: exl3_gemv_check <dump dir>
+  add_executable(exl3_gemv_check EXCLUDE_FROM_ALL src/core/exl3_gemv_check.cu src/kernels/cuda/exl3_gemv.cu src/core/exl3_ref.cpp)
+  target_include_directories(exl3_gemv_check PRIVATE include)
 endif()

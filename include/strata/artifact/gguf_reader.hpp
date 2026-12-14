@@ -144,6 +144,10 @@ inline const char* ggml_type_name(uint32_t t) {
         return "TQP6";
     case 149:
         return "TQP7";
+    case 150:   // Xolotl: TQP4 / TQP3 (pair trellis K = 4 / 3, 8 Dec 2026)
+        return "TQP4";
+    case 151:
+        return "TQP3";
     case kTypeF8E4M3:   // upstream's F8_E4M3 (43), told apart from MXFP8 by size (GgufFile::resolve_type43)
         return "F8_E4M3";
     default:
@@ -311,6 +315,14 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 128;
         bytes = 58;
         return true;
+    case 150:   // TQP4
+        elems = 128;
+        bytes = 34;
+        return true;
+    case 151:   // TQP3
+        elems = 128;
+        bytes = 26;
+        return true;
     default:
         return false;
     }
@@ -373,7 +385,8 @@ struct MetaValue {
     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
 };
 
-inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
+// keep_all: store every array element (default: a 64-element sample; prism.hadamard needs its sign and name tables whole)
+inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, bool keep_all = false) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
     MetaValue v;
     v.type = t;
@@ -424,7 +437,7 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         v.items.reserve((size_t)std::min<uint64_t>(v.count, 64));
         for (uint64_t i = 0; i < v.count; ++i) {
             MetaValue e = read_value(c, v.elem, depth + 1);
-            if (i < 64) v.items.push_back(std::move(e)); // keep a sample; the count is what matters
+            if (i < 64 || keep_all) v.items.push_back(std::move(e)); // keep a sample; the count is what matters
         }
         break;
     }
@@ -475,6 +488,27 @@ public:
     const MetaValue* get(const std::string& key) const {
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
+    }
+    /// A metadata value with EVERY item of its arrays (meta_ keeps a 64-item sample of most arrays): the header walked
+    /// again to the key.  For the few readers that need a whole array (Xolotl-hy4: hy_v4_flash.* and dfly.target_layers;
+    /// imported from Project Maya, MIT).  false: no such key.
+    bool get_full(const std::string& key, MetaValue& out) const {
+        if (meta_.find(key) == meta_.end()) return false;
+        Cursor c(base_, (size_t) size_);
+        c.read<uint32_t>();   // magic, version, n_tensors (parse() checked them)
+        c.read<uint32_t>();
+        c.read<uint64_t>();
+        const uint64_t n_kv = c.read<uint64_t>();
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            const std::string k = c.str();
+            const MetaType t = (MetaType) c.read<uint32_t>();
+            MetaValue v = read_value(c, t, 0, k == key);
+            if (k == key) {
+                out = std::move(v);
+                return true;
+            }
+        }
+        return false;
     }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
@@ -537,7 +571,8 @@ private:
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();
             MetaType t = (MetaType)c.read<uint32_t>();
-            meta_.emplace(std::move(key), read_value(c, t));
+            const bool keep_all = key.rfind("prism.", 0) == 0;
+            meta_.emplace(std::move(key), read_value(c, t, 0, keep_all));
         }
         tensors_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
@@ -570,6 +605,62 @@ private:
             data_start_ = size_;
         }
         resolve_type43();
+        split_shared_input_merges();
+    }
+
+    // llama.cpp's qwen4exp converter (#33626 on; every Qwen4-35B-A3B GGUF it writes) stores the matmuls that read one
+    // input as ONE weight [a | b] - the rows of a, then the rows of b: attn_qkv_gate = [attn_qkv | attn_gate],
+    // ssm_beta_alpha = [ssm_beta | ssm_alpha], hc_{attn,ffn}_down_inject = [hc_*_down | hc_*_inject] (convert
+    // `_SHARED_INPUT_MERGES`).  The engine reads Flash-Next's split names, so each merged 2-D tensor is listed here as
+    // its two halves: views of the same bytes (row-quantized types: a row is whole blocks along dim 0).  Row counts from
+    // the qwen4exp.ssm / hyper_connection keys; a tensor whose rows do not add up is left merged (the loaders then
+    // name the missing half).  The same split as basalt's converter (jesdga95, 11ea13b01), done at read time so any
+    // llama.cpp Qwen4 GGUF runs with --native as it is.
+    void split_shared_input_merges() {
+        const MetaValue* arch = get("general.architecture");
+        if (!arch || arch->type != MetaType::STRING) return;
+        const std::string& a = arch->s;
+        auto num = [&](const char* k) -> uint64_t {
+            const MetaValue* v = get(a + k);
+            return v && v->is_num() ? v->u : 0;
+        };
+        const uint64_t S = num(".ssm.state_size"), kh = num(".ssm.group_count"), vh = num(".ssm.time_step_rank");
+        const uint64_t lr = num(".hyper_connection.low_rank"), hc = num(".hyper_connection.count");
+        struct Merge { const char* merged; const char* a; uint64_t ra; const char* b; uint64_t rb; };
+        const Merge merges[] = {
+            {".attn_qkv_gate.weight", ".attn_qkv.weight", 2 * kh * S + vh * S, ".attn_gate.weight", vh * S},
+            {".ssm_beta_alpha.weight", ".ssm_beta.weight", vh, ".ssm_alpha.weight", vh},
+            {".hc_attn_down_inject.weight", ".hc_attn_down.weight", lr, ".hc_attn_inject.weight", hc},
+            {".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", lr, ".hc_ffn_inject.weight", hc},
+        };
+        std::vector<TensorInfo> out;
+        out.reserve(tensors_.size() + 128);
+        bool any = false;
+        for (const auto& t : tensors_) {
+            const Merge* m = nullptr;
+            if (t.name.rfind("blk.", 0) == 0 && t.shape.size() == 2)
+                for (const auto& mm : merges)
+                    if (t.name.ends_with(mm.merged)) { m = &mm; break; }
+            int be = 0, bb = 0;
+            if (m == nullptr || m->ra == 0 || m->rb == 0 || t.shape[1] != m->ra + m->rb ||
+                !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) {
+                out.push_back(t);   // a copy: tensors_ must stay intact (find() below, and kept as is when nothing splits)
+                continue;
+            }
+            const uint64_t row_bytes = t.shape[0] / (uint64_t) be * (uint64_t) bb;
+            const std::string stem = t.name.substr(0, t.name.size() - std::strlen(m->merged));
+            TensorInfo ha = t, hb = t;
+            ha.name = stem + m->a;
+            ha.shape[1] = m->ra;
+            hb.name = stem + m->b;
+            hb.shape[1] = m->rb;
+            hb.offset = t.offset + m->ra * row_bytes;
+            if (find(ha.name) || find(hb.name)) { out.push_back(t); continue; }   // both forms: keep the file's
+            out.push_back(std::move(ha));
+            out.push_back(std::move(hb));
+            any = true;
+        }
+        if (any) tensors_ = std::move(out);
     }
 
     // GGML type 43 means two things in files that exist: MXFP8 (llama.cpp #30817, closed unmerged; 33 bytes per 32
@@ -895,9 +986,12 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        // one entry per block: the main layers, optionally followed by the MTP blocks (upstream llama.cpp's converter
+        // lists block_count entries, e.g. 41 for Qwen4-35B-A3B's 40 + 1); only the main layers' entries are checked
+        if (v->type != MetaType::ARRAY || v->items.size() != v->count ||
+            (v->count != (uint64_t) g.n_layers && v->count != (uint64_t) (g.n_layers + g.n_mtp_layers)))
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
-                   " layers";
+                   " layers (or " + std::to_string(g.n_layers + g.n_mtp_layers) + " with the MTP blocks)";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.

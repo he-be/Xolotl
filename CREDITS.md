@@ -6,6 +6,13 @@
 
 - **[Strata](https://github.com/Niko1221/Strata)** by Niko1221: its engine, server and kernels, merged at 0.1.44.1.
 - **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)**.
+  Qwen4 day-0 support ([#33626](https://github.com/ggml-org/llama.cpp/pull/33626)): the converter whose GGUFs strata reads for Qwen4-35B-A3B.
+- **[Project Maya](https://github.com/alesha-pro/project-maya)** (MIT) by Peasant Smith (mw00), alesha-pro, Anbeeld and
+  Niko1221/the Strata contributors: the **Hy4 flash engine** vendored at `src/hy4f` (dense CUDA-graph decode, NVMe
+  Engram, DFly2 drafter, vision tower, the StrataEngine serve protocol), as the DeepSeek-V4.1 engine came from the
+  same authors (`third_party/project-maya`). Xolotl and Maya share the Strata lineage.
+- **[exllamav3](https://github.com/turboderp-org/exllamav3)** by turboderp (MIT, `third_party/exllamav3/`): the EXL3 trellis
+  format; Xolotl's EXL3 decode kernels and the host reference are ported from it.
 - The **Qwen3.8-27B dense port** is [perronemirko](https://github.com/perronemirko/Strata)'s.
 - The **DeepSeek-V4.1 and GLM-5.3-Flash engines**, the **GSQ quant**, **Xolotl Direct**, **fast mode** and the
   unification are Indras Mirror's.
@@ -13,20 +20,33 @@
 ## Models
 
 - Weights: DeepSeek, Zhipu AI and Qwen, with quants and fine-tunes by peasantsmith, ukisai, d0xin and gcsa-abliterix.
+- [Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) is ukisai's (Apache-2.0); Xolotl loads its attention tensors as a run-time override on our Qwen4 file.
+- Ember-4-35B-A3B, the EXL3 encode of Qwen4-35B-A3B Xolotl serves with `--exl3`, is Kryzern's.
 - SenseNova-Loop-9B by SenseTime; the dense engine's loop and mHC follow their reference `modeling_sensenova_loop.py`.
 - LFM3-Omni by [Liquid AI](https://huggingface.co/LiquidAI); its engine follows llama.cpp's LFM3 and libmtmd work.
 - Inkling-2-Mini by [Thinking Machines Lab](https://thinkingmachines.ai) (Apache 2.0); its engine's graph and image
   tower follow llama.cpp PR #32694 by [Pedro Cuenca](https://github.com/pcuenca) (MIT). Our release's refusal edit
   is [nokeep](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)'s convolution-aware "Unbound" edit; its DSpark
   drafter GGUF was converted by [unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF).
+- The think-less edit is [Concept Country](https://concept.country/research/weight-space-programming)'s weight-space
+  programming (Justin Bennington et al., Apache 2.0): their Qwen3.8-27B edit ships as a LoRA, and our Inkling /
+  Flash-Next ports follow their recipe. Looped-Qwen3.8-27B is [sliderforthewin](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B)'s
+  (MIT, code [jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen)).
 - ERNIE-5.5-Flash by [Baidu](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) (Apache 2.0); the engine reads the GGUF
   layout of llama.cpp PR [#31925](https://github.com/ggml-org/llama.cpp/pull/31925) by
   [FakerVSdonk](https://github.com/FakerVSdonk), and was checked tensor by tensor against that PR's build and the
   vLLM-ERNIE model code.
 - Muse Glimmer by Meta Superintelligence Labs; its engine follows llama.cpp's Muse Glimmer support (ggml-org/llama.cpp
   #26841: graph, chat parser, mtmd projector). The abliterated build it was measured with is darkc0de's, quantised by bartowski. Its DFlash drafter is Meta's; the drafter graph follows llama.cpp's `src/models/dflash.cpp`.
+- Hy4-flash by [Tencent](https://huggingface.co/tencent/Hy4-flash) (Tencent Hy licence); the engine is Project Maya's
+  (above). The uncensored Q3_K GGUF used as the XQ pipeline's stand-in, its tokenizer and its Engram/per-layer table
+  shard (served alongside the XQ) are [alesha-pro](https://huggingface.co/alesha-pro/Hy4-flash-Uncensored-GGUF)'s.
 
 ## Ideas
+
+- **[Strata PR #7120](https://github.com/Niko1221/Strata/pull/7120)** by [sjl623](https://github.com/sjl623) (MIT): the
+  measured CPU/PCIe miss-split fit (`HY4F_SPLIT_FIT`) and online expert heat (`HY4F_HEAT`) ported into `src/hy4f`.
+  Strata's own `spec/draft_policy.cpp` (Niko1221, MIT) is the model for `HY4F_SPEC_POLICY`'s cost-gated draft width.
 
 - **Ryan Flavell** ([PROMETHEVS](https://github.com/Magnvs7/Promethevs), MAGNVS Ltd): compress-then-correct, the idea
   behind fast mode's 2-bit expert shadow and the decode margin log.
@@ -40,6 +60,19 @@
 
 ## Contributors, with thanks
 
+- **Alexey Fateev ([alesha-pro](https://huggingface.co/alesha-pro))**: the Looped-Qwen3.8-Flash-Next adapter (MIT) and
+  its Strata fork, which our port started from; **Jason Titus ([jasontitus](https://github.com/jasontitus) /
+  sliderforthewin)**: `loopedqwen`, `dsv41-loop-eval` and the Looped-DeepSeek-V4.1-Flash adapter (and
+  Looped-Qwen3.8-27B); **Apple** for LoopCD-Hidden ([arXiv:2610.02185](https://arxiv.org/abs/2610.02185))
+- **[Pybsama](https://github.com/Pybsama)**: serving edge cases, each with regression tests: fenced JSON with embedded
+  triple backticks in structured output (#167), Hy4-flash tool calls (#168), and the MCP client's SSE end-of-stream,
+  `"error": null` replies, tool-name collisions, image-attached markers and config validation (#169); the Responses
+  API's JSON-mode ordering after tool calls, unstreamed tool arguments, reasoning replay and input validation (#196)
+- **[ServeurpersoCom](https://github.com/ServeurpersoCom)**: llama.cpp's modern Hy4 flash memory type
+  ([#32960](https://github.com/ggml-org/llama.cpp/pull/32960), MERGED) and the short-row `soft_max` / `sum_rows`
+  kernels ([#33187](https://github.com/ggml-org/llama.cpp/pull/33187)): one thread per row below 8 columns, which the
+  Hy4 k-pool indexer's millions of 4-wide rows need. Ported into our ggml patch behind `HY4F_INDEXER_SHORTROW`
+  (`Hy4-port L1`).
 - **[NektoDron](https://github.com/NektoDron)**
   - MMQ id slack, forced tool calls, the arena pipe and indexer WMMA opt-ins (#48-#52); checked #55
   - the Q3_K + GPTQ Q2_0 lite calibration and allocation tooling (#58)
@@ -56,6 +89,12 @@
   - the uniform expert cache reopen after an explicit-slot release (#130); explicit CPU worker and host placement for native
     DeepSeek (#131); DeepSeek-V4.1 predictor IDs read at their row stride (#132); the upstream CUDA radix top-k cutoff-tie fix
     backport (#133)
+- **[ElXreno](https://github.com/ElXreno)**: DeepSeek-V4.1 serving fixes and opt-ins measured on an RTX 5090 Laptop -
+  cancelled-prefill staging released before the cache regrow (#156), per-call MMVQ scratch sizing (#157), the file-tier
+  wait overlapped with PCIe and CPU expert runs (`STRATA_D3_FILE_OVERLAP`, #158), pass_v dense fusion, pinned readbacks
+  and 16-row pass graphs (#159), pooled prefix identity and stale-STOP turn-end saves (#160), prefix cache files
+  outside the page cache (#161), `STRATA_PREFIX_CACHE_SAVE_GAP` and the shutdown flush (#162), `STRATA_POOL_UMWAIT` on
+  GCC/Clang x86-64 (#164) and `XOLOTL_UMWAIT_SYNC` for CUDA stream syncs (#165)
 - **[Keisawaakira](https://github.com/Keisawaakira)** (from their fork, ported 2026-11-19 on `field-ports-20261119`):
   the DeepSeek-V4.1 decode switches rb10-rb18 and rb28/rb30 (ROUTE_FUSE, X_DEV, META_PULL, PF_HOSTWAIT, HIT_FAST,
   RB_HOOK, ATTN_TAIL, GRAPH_CONC, QKV_FUSE, DEMOTE_ASYNC, HIT_PF, ROUTER_BF16, INPUT_PACK, EMBD_RAM, LRU_LATE, each
@@ -86,6 +125,7 @@
 - **[jesdga95](https://github.com/jesdga95/basalt)** (Basalt, Jesus Gulfo): the Inkling-2-Mini prompt attention kernel (`attn_prompt.cu`, ported as `inkling_attn_prompt`) and the fused-decode and DSpark designs our Inkling kernels follow; the priced stream-all prefill chunk, quoted tool calls in
   string values, union/nullable tool parameters, IQ code bytes by shift, IQ1_M on MMQ, and the ideas behind the
   DeepSeek-V4.1 Engram read-ahead and late shared expert
+  Qwen4-35B-A3B (4 Dec 2026): splitting llama.cpp's merged Qwen4 tensors at read time (11ea13b01) and the `qwen4exp-40x256` expert profile the 35B verify window uses.
 - **[mehzhure](https://github.com/mehzhure)**: the Windows 11 / CUDA 12.8 port report with patches (#148): the tokenizer
   pack's special-id names (Glimmer's finish_reason), the MSVC + CUDA 12.x shared runtime, the 12.8 `cudaMemcpyBatchAsync` form
 

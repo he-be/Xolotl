@@ -1,11 +1,13 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
+#include "strata/kernels/soft_route.hpp"
 #include "strata/kernels/expert_keep.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/qwen35_attention.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/native_dense.hpp"
+#include "strata/core/exl3_model.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -18,6 +20,7 @@
 #include "strata/kernels/fuse_decode.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/lora_stack.hpp"
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/shared_expert.hpp"
@@ -35,9 +38,11 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
+#include "strata/kernels/gdn_gate.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include "strata/kernels/abl_proj.hpp"
 #include <exception>
 #include <filesystem>
 #include <cuda_runtime.h>
@@ -62,7 +67,8 @@ uint64_t q8k_bytes(int64_t n) { return (uint64_t) (n / Q8K_ELEMS_PER_BLOCK) * Q8
 /// `s_gemv_q8k` takes the canonical-form attributes; a `WeightRef` carries them, and a tensor that is NOT
 /// quantized has none.  Returns false and names the tensor rather than building a form out of zeroes - which
 /// would decode every code as `0 + bias` and produce a perfectly finite wrong answer.
-bool sform_of(const WeightRef& r, strata::kernels::SForm& f, const std::string& name, std::string& err) {    if (!r.quantized()) {        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? strata::kernels::Codebook::Iq4Nl : strata::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
+bool sform_of(const WeightRef& r, strata::kernels::SForm& f, const std::string& name, std::string& err) {    if (r.native_type == strata::core::kExl3Type) {        // exl3-port M4a: every T=1 dense site resolves its S-form before gemv_quantized; refuse HERE too so the        // message is the same one clear error and no caller reaches plane arithmetic on an EXL3 record.
+        err = strata::core::Exl3Model::not_wired("gemv_quantized", name);        return false;    }    if (!r.quantized()) {        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? strata::kernels::Codebook::Iq4Nl : strata::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
 // carried, not derived - see the note on `SForm::act_kind`
 return true;}
 /// The three canonical planes of a quantized tensor, located INSIDE the loaded region.
@@ -170,6 +176,12 @@ void project_bf16_pair(const float* x, const uint16_t* x_bf16, const uint16_t* w
 /// picks.  Producing only the one it thinks it needs is how the assumption gets baked in again.
 bool gemv_quantized(const WeightRef& w, const Planes& p, const strata::kernels::SForm& f, const uint8_t* x80, const uint8_t* xq8k,                    float* y, int64_t n_in, int64_t n_out, const std::string& name, void* stream,                    std::string& err, const float* x_f32 = nullptr, bool x_q8_1_ready = false) {
     using namespace strata::kernels;
+    if (w.native_type == strata::core::kExl3Type) {
+        // exl3-port M4a: refuse rather than run another kernel over EXL3 bytes.  The dense EXL3 matmul is the
+        // next slice; every dense projection of the T=1 path funnels through here.
+        err = strata::core::Exl3Model::not_wired("gemv_quantized", name);
+        return false;
+    }
     if (w.native_data) {
         if (!x_f32 || !w.native_q8_1 || !stream || n_in != w.ne0 || n_out != w.ne1) {
             err = name + ": native projection requires matching FP32 input and session scratch";
@@ -365,8 +377,14 @@ st_begin(layer, 12, stream);
 if (!gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim, v.name("attn_gate.weight"), stream, err, mixed,
                     w_qkv->native_data != nullptr && w_gate->native_data != nullptr)) return false;
 try {
-    if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
+    // the output gate: sigmoid (Flash-Next) or SiLU (`<arch>.ssm.output_gate`, gdn_gate.hpp) - the SiLU forms are the
+    // qwen35 kernels (fused step+norm, and the plain norm), already parity-tested
+    const bool gate_silu = strata::kernels::gdn_gate_silu();
+    if (fused_gdn && gate_silu) fused_gdn_step_norm_silu(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm,
+                                                         RMS_EPS, b.y, (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
+    else if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
                                        (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
+    else if (gate_silu) qwen35_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
     else if (native_gdn_enabled()) native_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
     else if (g_qwen35_gdn) qwen35_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
     else gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
@@ -420,12 +438,18 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 //      LEDGER L41 -> L42.
 project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
 strata::kernels::expert_keep_apply(b.logits, 1, g.n_expert, layer, stream);   // STRATA_EXPERT_KEEP (no-op when unset)
+strata::kernels::lora_stack_add(x, (int) g.n_embd, b.logits, (int) g.n_expert, layer, strata::kernels::kLsRouter, 1, stream);   // 8 Dec route correction
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
-// the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
-if (native_router_enabled() && g.n_expert == 512 && k == 10) {
-    try { native_router_top10(b.logits, b.ids, b.weights, stream); }
-    catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
+// the native fused router: 512 x 10 (Flash-Next's pinned kernel) or 256 x 8 (Qwen4-35B-A3B); anything else takes the
+// generic top-k kernel
+if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) k)) {
+    try {
+        if (g.n_expert == 512) native_router_top10(b.logits, b.ids, b.weights, stream);
+        else native_router_topk(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, 1, stream);
+    } catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
 } else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream);
+if (strata::kernels::soft_route_eps() > 0.0f)   // xolotl (8 Dec): XOLOTL_SOFT_ROUTE_EPS, continuous top-k boundary
+    strata::kernels::soft_route_boundary(b.logits, b.ids, b.weights, 1, (int) g.n_expert, (int) k, strata::kernels::soft_route_eps(), stream);
 // ---- THE DOORBELL, AND IT IS THE WHOLE POINT OF THE PROTOCOL.  The routed experts' INPUT (`x`) and the
 //      miss list (`ids`, `weights`) are published to the host HERE, before anything that depends on them,
 //      so a CPU pool can start on them while the GPU keeps working.  Both the copy and the ring are
@@ -448,7 +472,8 @@ strata::kernels::doorbell_ring(db->d_seq, stream);    }    return true;}
 bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                       const float* x, float* logits, int32_t* ids, float* weights, int n, void* stream, std::string& err) {
     using namespace strata::kernels;
-    const bool batched = native_bf16_projections && !(native_router_enabled() && g.n_expert == 512 && k == 10) &&
+    const bool batched = native_bf16_projections &&
+                         !(native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) k)) &&
                          !std::getenv("STRATA_ROUTE_PER_TOKEN");
     if (!batched || n == 1) {
         for (int t = 0; t < n; ++t) {
@@ -468,10 +493,16 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
     else
         bf16_gemv_fp32_mmvf_cols(x, (const uint16_t*) w_router->data, logits, g.n_embd, g.n_expert, n, stream);
     expert_keep_apply(logits, n, g.n_expert, layer, stream);   // STRATA_EXPERT_KEEP (no-op when unset)
+    lora_stack_add(x, (int) g.n_embd, logits, (int) g.n_expert, layer, kLsRouter, n, stream);   // 8 Dec route correction
     router_top10(logits, n, (int) g.n_expert, (int) k, ids, weights, stream);
     return true;
 }
 bool moe_shared(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,                const float* x, void* stream, std::string& err) {    using namespace strata::kernels;    const LayerView v(tables, layer);    const WeightRef* w_ginp = v.get("ffn_gate_inp_shexp.weight");    const WeightRef* w_sgate = v.get("ffn_gate_shexp.weight");    const WeightRef* w_sup = v.get("ffn_up_shexp.weight");    const WeightRef* w_sdown = v.get("ffn_down_shexp.weight");    const char* missing = !w_ginp ? "ffn_gate_inp_shexp.weight" : !w_sgate ? "ffn_gate_shexp.weight"                          : !w_sup ? "ffn_up_shexp.weight" : !w_sdown ? "ffn_down_shexp.weight" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
+    if (w_sgate->native_type == strata::core::kExl3Type || w_sup->native_type == strata::core::kExl3Type ||
+        w_sdown->native_type == strata::core::kExl3Type) {   // exl3-port M4a: not wired yet
+        err = strata::core::Exl3Model::not_wired("shared_expert", v.name("ffn_gate_shexp.weight"));
+        return false;
+    }
 // ---- the shared expert.  Its three weights are quantized, so they need their planes.
 SForm f_gate, f_up, f_down;    if (!sform_of(*w_sgate, f_gate, v.name("ffn_gate_shexp.weight"), err)) return false;    if (!sform_of(*w_sup, f_up, v.name("ffn_up_shexp.weight"), err)) return false;    if (!sform_of(*w_sdown, f_down, v.name("ffn_down_shexp.weight"), err)) return false;    Planes p_gate, p_up, p_down;    if (!plane_ptrs(*w_sgate, v.name("ffn_gate_shexp.weight"), p_gate, err)) return false;    if (!plane_ptrs(*w_sup, v.name("ffn_up_shexp.weight"), p_up, err)) return false;    if (!plane_ptrs(*w_sdown, v.name("ffn_down_shexp.weight"), p_down, err)) return false;
 // `ffn_gate_inp_shexp` is a 1-D BF16 vector, so THE ARENA HOLDS 2 BYTES PER ELEMENT, not 4 - the loader
@@ -672,6 +703,72 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         }
         return (uint8_t*) m;
     };
+    // xolotl (8 Dec): the default on Linux is a 2 MiB-aligned anonymous mapping with MADV_HUGEPAGE, registered before
+    // any page is touched. Measured on a 10 GiB copy (4090 host, THP madvise): cudaHostAlloc 7.58 s, anonymous +
+    // register 4.78 s, + MADV_HUGEPAGE 1.15 s - the Qwen4 1M-context K/V (10.3 GiB) pinned in ~1 s instead of 8.
+    // Huge pages are asked for only when the free 2 MiB blocks could back at least half of the copy (the arena's
+    // #2126 rule: compaction on a fragmented box stalls the load), else plain 4 KB pages. STRATA_KV_HOST_REGISTER=0
+    // keeps cudaHostAlloc first (the old default); =1 the plain register.
+    static const int thp_first = [] {
+        const char* e = std::getenv("STRATA_KV_HOST_REGISTER");
+        return (e != nullptr && (e[0] == '0' || e[0] == '1')) ? 0 : 1;
+    }();
+    auto register_thp = [](uint64_t n) -> uint8_t* {
+        constexpr uint64_t kAlign = 2ull << 20;
+        const uint64_t padded = n + kAlign;
+        void* raw = mmap(nullptr, (size_t) padded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw == MAP_FAILED) return nullptr;
+        const uintptr_t start = (uintptr_t) raw, aligned = (start + kAlign - 1) & ~(uintptr_t) (kAlign - 1);
+        if (aligned > start) munmap(raw, aligned - start);
+        const uintptr_t end = aligned + n, raw_end = start + padded;
+        if (raw_end > end) munmap((void*) end, raw_end - end);
+        void* m = (void*) aligned;
+        // free 2 MiB-or-larger blocks now (/proc/buddyinfo orders 9+), as pinned.cu's free_huge_bytes
+        uint64_t free_huge = 0;
+        if (std::FILE* f = std::fopen("/proc/buddyinfo", "r")) {
+            char line[512];
+            while (std::fgets(line, sizeof line, f) != nullptr) {
+                const char* q = std::strstr(line, "zone");
+                if (q == nullptr) continue;
+                q += 4;
+                while (*q == ' ') ++q;
+                while (*q != '\0' && *q != ' ') ++q;
+                for (int o = 0; o < 11; ++o) {
+                    char* e = nullptr;
+                    const unsigned long long v = std::strtoull(q, &e, 10);
+                    if (e == q) break;
+                    if (o >= 9) free_huge += v * (4096ull << o);
+                    q = e;
+                }
+            }
+            std::fclose(f);
+        }
+        // the expert arena is pinned AFTER the K/V and is what the CPU pool streams every token: it keeps the huge
+        // pages. The K/V copy (read only on a VRAM miss) takes them only when XOLOTL_KV_THP_HEADROOM_GIB (24) more
+        // stay free for the arena; else 4 KB pages (still ~3 s faster than cudaHostAlloc on 10 GiB).
+        static const uint64_t headroom = [] {
+            const char* e = std::getenv("XOLOTL_KV_THP_HEADROOM_GIB");
+            return (uint64_t) (e != nullptr && *e != '\0' ? std::atoll(e) : 24) << 30;
+        }();
+        const bool thp = free_huge >= n + headroom && madvise(m, (size_t) n, MADV_HUGEPAGE) == 0;
+        if (cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+            (void) cudaGetLastError();
+            munmap(m, (size_t) n);
+            return nullptr;
+        }
+        static bool said = false;
+        if (!said) {
+            std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister%s\n",
+                         thp ? " on transparent huge pages" : " (4 KB pages: too few free 2 MiB blocks)");
+            said = true;
+        }
+        return (uint8_t*) m;
+    };
+    if (thp_first && !register_first) {
+        if (uint8_t* m = register_thp(bytes)) return m;
+        if (uint8_t* h = host_alloc(bytes)) return h;
+        return register_anon(bytes);
+    }
     if (register_first) {
         if (uint8_t* m = register_anon(bytes)) return m;
         return host_alloc(bytes);
@@ -865,7 +962,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = st.kv_q4 || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V (below)
+    // XOLOTL_KV_Q4_NOROT=1 (STRATA_ also; A/B only, 8 Dec): plain Q4_0 K/V without the Hadamard rotation, as llama.cpp's q4_0 cache
+    static const bool q4_norot = [] { const char* e = std::getenv("XOLOTL_KV_Q4_NOROT"); if (!e || !*e) e = std::getenv("STRATA_KV_Q4_NOROT"); return e && e[0] == '1'; }();
+    st.kv_rot = (st.kv_q4 && !q4_norot) || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V (below)
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
@@ -1280,6 +1379,7 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV
     strata::kernels::fwht256_inplace_cuda(b.kcur, g.n_head_kv, stream);
     strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
 }
+if (g.head_dim == 256) strata::kernels::kv_fp4sim(b.kcur, b.vcur, g.n_head_kv, stream);   // STRATA_KV_FP4SIM (A/B)
 if (st.kv_q4) {
     strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
 } else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
@@ -1457,6 +1557,10 @@ bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffe
              float* logits, void* stream, std::string& err) {
     const WeightRef* wo = tables.find("output.weight");
     if (!wo) { err = "output.weight is missing"; return false; }
+    if (wo->native_type == strata::core::kExl3Type) {   // exl3-port M4a: not wired yet
+        err = strata::core::Exl3Model::not_wired("lm_head", "output.weight");
+        return false;
+    }
     strata::kernels::SForm form;
     Planes planes;
     if (!sform_of(*wo, form, "output.weight", err) ||

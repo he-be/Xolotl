@@ -51,7 +51,8 @@ visits 5, 23, 41 and the final norm, and propose up to 7 tokens per step through
 [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)); `xolotl-inkling-dspark` runs the
 drafter alone against saved target taps.
 
-- Greedy requests decode speculatively; sampled requests decode normally and keep the drafter fed.
+- Greedy and sampled requests both decode speculatively (sampled speculation is exact: the target's own sample decides each
+  token; `XOLOTL_SPEC_SAMPLED=0` limits it to greedy).
 - The short convolutions make the model recurrent, so a rejected draft is undone exactly: every verify keeps its
   `[conv state ; chunk inputs]` and the state after the accepted prefix is copied back (no second forward). Sliding
   ring cells of rejected positions are marked empty; global K/V is positional.
@@ -102,6 +103,76 @@ Mean perplexity is unchanged in every arm (within one standard error). `XOLOTL_I
 `=2` rotates every leg (f16 and q8_0 too; with f16 it matches the unrotated cache within the floor, the
 exactness check).
 
+## Long context with little VRAM: `--kv-vram` and `--kv-sparse` (opt-in)
+
+`--kv-vram N` keeps the first N cells of the global layers' K/V on the card and the rest in pinned host RAM, so the
+context is no longer capped by VRAM: `--context 524288 --kv-vram 32768` runs 512K on a 12 GB card at the VRAM of a
+32K context (k8v4: ~10.5 KB a token; the host part of 512K is 6.1 GiB). Prompts stream the host part through the fused
+prompt kernel in 32K-cell chunks and merge the partial softmax sums with the VRAM part. Decode runs the host part on
+the CPU (AVX2 k8v4 kernel, cell slices claimed by a persistent thread pool) while the GPU does the VRAM part, and the
+two merge in the existing split-K reduce. Before the boundary the result is identical to the all-VRAM path; past it,
+greedy output matched on our checks and per-token NLL stayed within the engine's own precision noise. Works with
+`--dspark`: a speculative verify chunk (up to 16 tokens) reads the host part per token up to its own position, and with
+`--kv-sparse` picks one page set for the whole chunk (the union of what each token wants). 34.5K prompt, 33.5K cells in
+host RAM, RTX 4090: greedy 128 tokens with the drafter identical to without it, exact and sparse; no speed gain yet
+(22.1 vs 23.0 tok/s exact, 44.0 vs 44.5 sparse) because the CPU op costs about the same per token in a verify chunk as
+in a single step.
+
+With exact attention, decode past the resident part is bound by host RAM bandwidth: every token reads the whole host
+K/V once per global-layer visit (8 per token). Measured with a 10.98 GB XQT build (same recipe as the released 10.94 GB
+file), `--context 524288 --kv-vram 32768`, before the current CPU kernel and slice scheduling (+12-17 % and +16 %
+decode at 34K in our A/B runs):
+
+| prompt | RTX 4090 prefill / decode tok/s | RTX 3060 12 GB prefill / decode tok/s |
+| --- | ---: | ---: |
+| 8.9K | 3,988 / 132 | 725 / 48.6 |
+| 34.6K | 5,187 / 86 | 726 / 37.4 |
+| 137.7K | 3,969 / 10.5 | 445 / 8.0 |
+| 267.9K | 2,909 / 5.3 | 289 / 4.1 |
+| 495.3K | 1,955 / 2.7 | |
+
+VRAM stays at 13.6-14.5 GB on the 4090 and 11.0-11.6 GB on the 3060 at every depth. Needle found at 32K, 128K, 256K
+and 500K (498,925 tokens). A follow-up turn on a cached 495K prompt answers in 1.7 s. (Ryzen 7 5700X, DDR4; the
+3060 is on a PCIe 3.0 x4 slot.)
+
+`--kv-sparse N` (needs `--kv-vram`; **not exact**) makes decode read only part of the host K/V: per K/V head the N
+cells on the 64-cell pages that score highest, half by a landmark (q · the page's mean key, as in ShadowKV) and half
+by an upper bound on q · k (the page's per-dimension key min / max, as in Quest), plus the newest 1,088 cells (their
+position bias is not flat yet). Pages it skips still count, as 64 cells at their mean key and mean value. Attention
+over the pages it reads is exact. The page summaries are built on first use and rebuilt from wherever a step writes.
+Measured on a 34.5K prompt with 1K cells resident (33.5K in host RAM), RTX 3060, against exact attention over the
+host part:
+
+| `--kv-sparse` | host-output rel. error | greedy 128 tokens vs exact | decode tok/s |
+| --- | ---: | --- | ---: |
+| off (exact) | 0 | | 21.3 |
+| 1024 | 0.157 | identical | |
+| 2048 | 0.110 | identical | 30.5 |
+| 4096 | 0.078 | identical | |
+
+At long context on the same 3060 (`--context 524288 --kv-vram 32768 --kv-sparse 2048`, the released 10.94 GB file):
+137.5K prompt 448 / **24.5** tok/s prefill / decode (exact: 8.0 decode), 267.2K prompt 291 / **18.8** (exact: 4.1).
+
+Inkling's global heads spread their attention widely, so the error is higher than these methods report on other
+models; treat it as an option for long documents where exact decode is too slow. **Not for agent loops:** two
+coding-agent runs (QuetzaCodetl worker, 32.6K-token prompt, 32K cells resident, RTX 3060) derailed with
+`--kv-sparse 2048` (a 33K-token thinking loop on a one-line bug; a reply that ran past 20K tokens without a tool call),
+while the same task with exact attention finished and passed its tests in 4 minutes.
+
+DSpark on a 12 GB card next to the 10.94 GB file: the BF16 drafter with its buffers (one compute buffer per verify
+length) needs about 1 GB more than the RTX 3060 has. It fits with the Q8_0 drafter
+(`tools/inkling/quant_dspark.py`, 402 MB; same acceptance and identical output as BF16 on our check),
+`XOLOTL_DSPARK_WINDOW=8192` and `XOLOTL_DSPARK_MAXD=3` (11.6 GB), but it did not pay there: served greedy 700-token
+answers ran 47.9 / 49.7 / 43.3 tok/s with it against 49.1 / 49.5 / 49.8 without (two code prompts, one prose). A
+drafter step takes ~17 ms on the 3060 and a 3-4 token verify costs about two plain steps, so we leave it off on 12 GB
+cards. `XOLOTL_INKLING_SPARSE_SEL=0|1|2`
+picks Quest / landmark / both (default), `XOLOTL_INKLING_SPARSE_APPROX=0` drops the skipped-page estimate,
+`XOLOTL_INKLING_SPARSE_CHECK=1` prints the error against exact attention (slow).
+
+Spill switches (default on, `=0` off): `XOLOTL_INKLING_SPILL_FUSED`, `_SPILL_CPUOP`, `_SPILL_FAR`, `_SPILL_TP`,
+`_SPILL_SIMD` (`=3` the previous CPU kernel); `XOLOTL_INKLING_SPILL_SLICES` (default 32) sets the CPU slices per
+token; `XOLOTL_INKLING_SPILL_PROF=1` prints the CPU op's time and the gap between visits.
+
 ## Get a GGUF
 
 - **Exact parent (what the numbers above use):** the official checkpoint keeps its experts in NVFP4 (layers 0-19)
@@ -116,11 +187,13 @@ exactness check).
   optional). Not yet tested here; a dequantised BF16 file is ~52 GB, so on a 24 GB card use a quant or
   `--cpu-exps`.
 
-## XQT edition (experimental, not released)
+## XQT edition: the 12 GB card file
 
-Xolotl's ggml now has trellis-coded expert types (TQP5 / TQP6 / TQP7). A 13.9 GB Inkling test file with 18 expert
-tensors in TQP measured closer to the parent model than the XQ file (agent-KL CE 0.19618 vs 0.19939, benchmarks at
-parity) but prompts were 14-26 % slower, so it is not released. A smaller XQT at the XQ file's quality is being tested.
+[IndrasMirror/Inkling-2-Mini-XQT-Uncensored](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQT-Uncensored)
+(28 Nov 2026): Unbound v3 in 10.94 GB, with part of the routed experts in Xolotl's trellis-coded types (TQP5 / TQP6 /
+TQP7), so the whole model and 32K of context fit a 12 GB card. RTX 3060 12 GB, k8v4, 8K prompt: 32K context 10.9 GB
+VRAM, 765 tok/s prefill, 48.3 tok/s decode; 64K context 11.3 GB, 516 / 48.4. MMLU-100 77 %, HumanEval-21 21/21,
+tool 10/10, agent 3/3, MATH-24 91.7 / 91.7 / 83.3 %. Xolotl only (other engines refuse the TQP types).
 
 ## Build and run
 

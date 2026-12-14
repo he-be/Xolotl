@@ -33,6 +33,10 @@ constexpr uint32_t F32 = 0, F16 = 1, Q8_0 = 8, Q3_K = 11, Q5_K = 13, Q6_K = 14, 
 
 /// One layer's routed experts: the type of each expert's gate+up and of its down, and where each expert's rows are
 /// (tensor name + slot inside it).  Uniform roles have a single tensor (slot == expert id).
+/// XQL3 (12 Dec 2026): an expert type-map value meaning "this expert is an EXL3 trellis expert held by the file's EXL3 sidecar"
+/// (experts.exl3 + exl3_experts.txt, STRATA_EXL3 or <model stem>.exl3/ next to the file): no stacked GGUF tensor holds it.
+constexpr int kDs41TypeExl3Sidecar = 254;
+
 struct Ds41ExpertMap {
     std::vector<int> gu_type, d_type;              ///< [n_expert] ggml type ids
     std::vector<int> gu_slot, d_slot;              ///< [n_expert] index inside the type's stacked tensor
@@ -53,6 +57,9 @@ struct Ds41Geometry {
     double swiglu_limit = 0;
     std::vector<int64_t> ratio;                      ///< [n_layer] 0 / 2 / 1
     std::vector<int64_t> kv_sources, index_sources;
+    /// deepseek41.attention.output_fp8 (optional, 0 = absent): model.py 1214+ FP8-rounds the attention output o
+    /// (act_quant, 32-block, ue8m0) before the grouped wo_a einsum; 1017 does not.  Applied with act_quant only.
+    bool attn_o_fp8 = false;
     // Engram
     std::vector<int64_t> engram_layers, engram_rows; ///< layer ids, table rows per layer
     int64_t engram_heads = 0, engram_dim = 0, engram_ngram = 0, engram_pad = 0, engram_cvocab = 0;
@@ -482,6 +489,7 @@ inline std::string ds41_read_geometry(const GgufModel & model, Ds41Geometry & G)
     const GgufFile & g = model.meta();
     const MetaValue * arch = g.get("general.architecture");
     if (!arch || arch->s != "deepseek41") return "not a deepseek41 GGUF";
+    if (const MetaValue * of = g.get("deepseek41.attention.output_fp8"); of && of->is_num()) G.attn_o_fp8 = of->num() != 0;
     if (ds41_is_llamacpp_gguf(model)) {
         const std::string e = ds41_read_geometry_llamacpp(model, G);
         return e.empty() ? ds41_check_geometry(G) : e;
@@ -684,8 +692,11 @@ inline std::string ds41_check_tensors(const GgufModel & m, Ds41Geometry & G, con
             std::map<int, int> count;
             for (uint64_t e = 0; e < NE; ++e) { tv[e] = mv[e]; sv[e] = mv[e] == obt ? (int) e : count[mv[e]]++; }
             for (const auto & [t, n] : count) {
-                // MXFP4 = an expert kept exactly as trained (the checkpoint's own FP4 bytes)
-                if (t != (int) ty::Q2_0 && t != (int) ty::Q3_K && t != (int) ty::PTQ1_0 && t != (int) ty::MXFP4)
+                if (t == kDs41TypeExl3Sidecar) continue;   // XQL3: in the EXL3 sidecar, no tensor here (Ds41FileBlobs checks it)
+                // MXFP4 = an expert kept exactly as trained (the checkpoint's own FP4 bytes); TQP5/6/7 (147-149) = the
+                // Gyro-L pair trellis (XQT editions: native_fmt3 has their CPU rows, the tier's MMVQ their GPU dots)
+                if (t != (int) ty::Q2_0 && t != (int) ty::Q3_K && t != (int) ty::PTQ1_0 && t != (int) ty::MXFP4 &&
+                    !(t >= 147 && t <= 149))
                     return mapn + ": type " + std::to_string(t) + " is not an expert tier";
                 std::string tn = ggml_type_name((uint32_t) t);
                 for (char & c : tn) c = (char) std::tolower((unsigned char) c);
