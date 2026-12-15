@@ -38,6 +38,8 @@ struct Ds41Pipeline {
     std::vector<int> split_layers;   ///< increasing layer indices; stage s is [bound(s), bound(s+1))
     std::vector<float> handoff_host;   ///< pinned-capable host buffer for cross-GPU handoff
     std::unique_ptr<Ds41HeadStage> head;
+    bool full_import = true;    ///< next handoff copies the shadow layers' caches whole (set at each request's start)
+    bool always_full = false;   ///< batch slots / STRATA_SPLIT_FULLCOPY=1: never the rows-only copy
 
     ~Ds41Pipeline();
 

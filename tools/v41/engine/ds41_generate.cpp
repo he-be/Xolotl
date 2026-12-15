@@ -3218,6 +3218,7 @@ int main(int argc, char ** argv) {
                 admit_max = mn;
                 line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;
             }
+            for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).clear_vision();
             dense.clear_vision();
             if (previous_vision && !pool_on) {   // the single park: token-only reuse, an image prompt is never continued
                 hist.clear();
@@ -3383,11 +3384,17 @@ int main(int argc, char ** argv) {
                     live_id.clear();
                     snap_len = -1;
                 }
-                dense.set_vision(vis_rows.data(), vis_pos.data(), (int) vis_pos.size());
+                // every stage of a layer split routes image positions with exp_probs_b_vl, and stage 0 writes the rows
+                for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).set_vision(vis_rows.data(), vis_pos.data(), (int) vis_pos.size());
+                pipe.full_import = true;
+                if (&dense != &pipe.dense(pipe.n_stages() - 1)) dense.set_vision(vis_rows.data(), vis_pos.data(), (int) vis_pos.size());
                 previous_vision = true;
             } else {
+                for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).clear_vision();
                 dense.clear_vision();
             }
+            pipe.full_import = true;   // a request's first handoff copies the shadow layers whole (restores, new conversation)
+            if (NS > 0) pipe.always_full = true;
             // batch slots: the request works in its slot (an admission's, or the idle one that offers the most): the dense
             // half is bound to it, and hist / live_id / snap_len / .. below are its conversation until this iteration ends
             const int my_slot = pick_slot(admit, ids, rid);
@@ -3409,6 +3416,7 @@ int main(int argc, char ** argv) {
                     cv[(size_t) my_slot].used = now_ms();
                     gslot = -1;
                     feed_yield = nullptr;
+                    for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).clear_vision();
                     dense.clear_vision();   // a window's rows are text (and these rows die with the request)
                 };
 #if defined(DS41_HAVE_DSPARK)

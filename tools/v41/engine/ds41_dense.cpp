@@ -3031,7 +3031,7 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
     im.engram.set_hot_path(cfg.engram_hot);
     im.vision = cfg.vision;
     if (im.vision) {
-        for (int64_t l = 0; l < im.nl; ++l) {
+        for (int64_t l = im.layer_lo; l < im.layer_hi; ++l) {   // this instance's layers (a layer split loads only those)
             if (!im.w.has("blk." + std::to_string(l) + ".exp_probs_b_vl.bias")) {
                 err = "--vision requires exp_probs_b_vl.bias in every layer";
                 return false;
@@ -4807,7 +4807,20 @@ static void copy_tensor_cols(ggml_tensor * dst, const ggml_tensor * src, int col
     }
 }
 
-bool Ds41Dense::import_layer_cache_from(const Ds41Dense & src, int64_t global_layer, int col0, int n) {
+// rows [r0, r1] of a [cols, rows] tensor (row = ne[1] index), src -> dst through the host
+static void copy_tensor_rows(ggml_tensor * dst, const ggml_tensor * src, int64_t r0, int64_t r1) {
+    if (!dst || !src || ggml_nbytes(dst) != ggml_nbytes(src)) return;
+    r0 = std::max<int64_t>(0, r0);
+    r1 = std::min<int64_t>(src->ne[1] - 1, r1);
+    if (r1 < r0) return;
+    const size_t off = (size_t) r0 * src->nb[1], len = (size_t) (r1 - r0 + 1) * src->nb[1];
+    static thread_local std::vector<uint8_t> buf;
+    if (buf.size() < len) buf.resize(len);
+    ggml_backend_tensor_get(src, buf.data(), off, len);
+    ggml_backend_tensor_set(dst, buf.data(), off, len);
+}
+
+bool Ds41Dense::import_layer_cache_from(const Ds41Dense & src, int64_t global_layer, int col0, int n, bool rows_only) {
     Impl & im = *p_;
     const Impl & sm = *src.p_;
     if (global_layer < 0 || global_layer >= im.nl || col0 < 0 || n < 1 || col0 + n > im.NC) return false;
@@ -4819,8 +4832,18 @@ bool Ds41Dense::import_layer_cache_from(const Ds41Dense & src, int64_t global_la
         copy_tensor_cols(L.sel, SL.sel, col0, n, col_bytes);
         copy_tensor_cols(L.selm, SL.selm, col0, n, col_bytes);
     }
-    if (L.comp && SL.comp) copy_tensor_bytes(L.comp, SL.comp, im.backend);
-    if (L.idxk && SL.idxk) copy_tensor_bytes(L.idxk, SL.idxk, im.backend);
+    if (rows_only && L.ratio >= 1 && L.ratio <= 2) {
+        // a pass's position p writes compressed row p / ratio once its group is done, else the spare (last) row
+        const int64_t r = L.ratio, p_lo = (int64_t) sm.pos0 + col0, p_hi = p_lo + n - 1;
+        for (auto pr : { std::make_pair(L.comp, SL.comp), std::make_pair(L.idxk, SL.idxk) }) {
+            if (!pr.first || !pr.second) continue;
+            copy_tensor_rows(pr.first, pr.second, p_lo / r, p_hi / r);
+            copy_tensor_rows(pr.first, pr.second, pr.second->ne[1] - 1, pr.second->ne[1] - 1);
+        }
+    } else {
+        if (L.comp && SL.comp) copy_tensor_bytes(L.comp, SL.comp, im.backend);
+        if (L.idxk && SL.idxk) copy_tensor_bytes(L.idxk, SL.idxk, im.backend);
+    }
     if (L.raw && SL.raw) copy_tensor_bytes(L.raw, SL.raw, im.backend);
     if (L.st_kv && SL.st_kv) copy_tensor_bytes(L.st_kv, SL.st_kv, im.backend);
     if (L.st_sc && SL.st_sc) copy_tensor_bytes(L.st_sc, SL.st_sc, im.backend);

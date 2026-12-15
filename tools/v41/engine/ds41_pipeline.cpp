@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 
@@ -211,8 +212,11 @@ bool Ds41Pipeline::sync_handoff_between(int from_stage, int to_stage, int col0, 
         err = "import_handoff_from: " + d1.last_error();
         return false;
     }
+    static const bool env_full = std::getenv("STRATA_SPLIT_FULLCOPY") && std::getenv("STRATA_SPLIT_FULLCOPY")[0] == '1';
+    const bool rows_only = !full_import && !always_full && !env_full;
+    if (to_stage + 1 == n_stages()) full_import = false;   // every stage got this pass whole
     for (int64_t gl : stages[(size_t) to_stage].import_layers) {
-        if (!d1.import_layer_cache_from(d0, gl, col0, n)) {
+        if (!d1.import_layer_cache_from(d0, gl, col0, n, rows_only)) {
             err = "layer cache handoff L" + std::to_string((long long) gl);
             return false;
         }
@@ -395,6 +399,21 @@ bool ds41_build_pipeline(const std::string & model, const std::string & layer_sp
         Ds41MoeConfig mc = mc_template;
         mc.cuda_device = st.cuda_device;
         if (stage_pcie.size() == (size_t) n_stages) mc.pcie_frac = stage_pcie[(size_t) s];
+        // STRATA_STAGE_ARENA_GIB=a,b,..: each stage's RAM arena (--arena-gib is otherwise allocated once PER STAGE, so two
+        // stages pinned twice the budget and the host ran out of memory)
+        if (const char * sa = std::getenv("STRATA_STAGE_ARENA_GIB"); sa && *sa) {
+            std::vector<double> v;
+            const char * q = sa;
+            while (*q) {
+                char * e = nullptr;
+                v.push_back(std::strtod(q, &e));
+                if (e == q) break;
+                q = (*e == ',') ? e + 1 : e;
+            }
+            if (v.size() == (size_t) n_stages) { mc.arena_gib = v[(size_t) s]; mc.max_arena_gib = v[(size_t) s]; }
+            else std::fprintf(stderr, "ds41: STRATA_STAGE_ARENA_GIB has %zu values for %d stages - ignored\n", v.size(), n_stages);
+            if (s == 0) std::fprintf(stderr, "ds41: per-stage arena (STRATA_STAGE_ARENA_GIB=%s)\n", sa);
+        }
         if (!mc.cpu_only && mc.slots <= 0) {
             const double share = (double) (st.layer_hi - st.layer_lo) / (double) TG.n_layers;
             mc.slot_gib = free_vram_gib(st.backend, vram_margin_gib) * std::max(0.35, share);

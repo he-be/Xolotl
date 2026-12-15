@@ -309,7 +309,9 @@ public:
     bool import_handoff_from(const Ds41Dense & src, int src_cuda_device, int dst_cuda_device, int col0, int n, void * cuda_stream,
                              std::vector<float> & pinned_host);
     /// Copy persistent / per-column layer state for a dependency layer from `src` (pipeline handoff).
-    bool import_layer_cache_from(const Ds41Dense & src, int64_t global_layer, int col0, int n);
+    /// rows_only: copy only the compressed rows the source's current pass wrote (positions pos0 + col0 .. + n) and the
+    /// spare row; the raw window and compressor state still go whole.  false = every byte (the first pass of a request).
+    bool import_layer_cache_from(const Ds41Dense & src, int64_t global_layer, int col0, int n, bool rows_only = false);
     bool import_cand_from(const Ds41Dense & src, int col0, int n);
     /// begin() without the embedding init graph; state columns must already hold the handoff (import_handoff).
     bool begin_continued(const int * tids, int n, int pos0);
