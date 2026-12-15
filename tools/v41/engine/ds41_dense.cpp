@@ -757,8 +757,9 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
                 }
             }
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(w.ctx, ggml_backend_get_default_buffer_type(im.backend));
-        if (!buf) { err = "cannot allocate the dense weights on the backend"; return false; }
-        w.bufs.push_back(buf);
+        // no tensor at all (STRATA_SPLIT_REPLAY's empty first stage): nothing to allocate - ggml returns no buffer then
+        if (!buf && ggml_get_first_tensor(w.ctx) != nullptr) { err = "cannot allocate the dense weights on the backend"; return false; }
+        if (buf) w.bufs.push_back(buf);
         // STRATA_DENSE_REQUANT_CACHE=<dir> (llm-server): the conversions below cost ~25 s a load (q6_K's reference
         // quantizer is CPU-bound; the reads are not the cost - measured with the source in the page cache).  Their
         // output is written once to <dir>/<model>.<key>.dense-rq, in the order this loop converts, and read back on
@@ -2977,7 +2978,9 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
     } else {
         im.layer_lo = std::max<int64_t>(0, cfg.layer_lo);
         im.layer_hi = cfg.layer_hi < 0 ? im.nl : std::min<int64_t>(cfg.layer_hi, im.nl);
-        if (im.layer_lo >= im.layer_hi) { err = "invalid layer range"; return false; }
+        // an empty range only for STRATA_SPLIT_REPLAY's first stage (built with no layer: its handoffs come from a file)
+        const bool replay_empty = im.layer_lo == im.layer_hi && std::getenv("STRATA_SPLIT_REPLAY") && *std::getenv("STRATA_SPLIT_REPLAY");
+        if (im.layer_lo >= im.layer_hi && !replay_empty) { err = "invalid layer range"; return false; }
     }
     const Ds41Geometry & G = im.g;
     im.D = G.n_embd; im.HC = G.hc; im.DH = G.d_head; im.DHR = G.d_rope; im.NH = G.n_head; im.OG = G.o_groups;

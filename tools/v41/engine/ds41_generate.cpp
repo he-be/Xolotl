@@ -2304,7 +2304,9 @@ int main(int argc, char ** argv) {
             if (!dense.set_columns(0)) { ferr = dense.last_error(); return false; }
             if (rdev1) rdev1 = dense.routed_dev();
         }
-        tier.release_chunk();
+        // every stage's chunk region (a layer split's later stage held its 3 GiB prestage region into the decode, where
+        // the VRAM cache re-opened 3 GiB short: 269 experts instead of ~480 on the 5080, 2026-12-15 replay)
+        for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_chunk();
         return true;
     };
 
@@ -4596,7 +4598,7 @@ int main(int argc, char ** argv) {
                     dense.release_pass();
                     const bool cleaned = !dc.elastic_cols || dense.set_columns(0);
                     if (rdev1) rdev1 = dense.routed_dev();
-                    tier.release_chunk();
+                    for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_chunk();
                     tier.rebalance_tick(true);
                     if (cleaned) std::printf("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0 0 0 0 0\n",
                                              total, now_ms() - tp0, reused);
