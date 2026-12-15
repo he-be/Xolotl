@@ -5030,6 +5030,18 @@ bool Ds41Dense::export_split_handoff(int col0, int n, const std::vector<int64_t>
                 if (r1 >= r0) seg(which, gl, t, (size_t) r0 * t->nb[1], (size_t) (r1 - r0 + 1) * t->nb[1]);
                 seg(which, gl, t, (size_t) (t->ne[1] - 1) * t->nb[1], t->nb[1]);
             }
+        } else if (L.ratio >= 1 && L.ratio <= 2 && std::getenv("STRATA_SPLIT_NET_FRONT")) {
+            // the network worker's whole copy (a request's first handoff): the rows of positions 0 .. this pass's last
+            // + the spare row - the rows past it are written before anything reads them (positional), and at ctx 256K
+            // the whole tensors were ~100 MB on the wire per request
+            const int64_t r = L.ratio, p_hi = (int64_t) im.pos0 + col0 + n - 1;
+            for (int which : { 2, 3 }) {
+                const ggml_tensor * t = split_seg_tensor(im, which, gl);
+                if (!t) continue;
+                const int64_t r1 = std::min<int64_t>(t->ne[1] - 2, p_hi / r);
+                if (r1 >= 0) seg(which, gl, t, 0, (size_t) (r1 + 1) * t->nb[1]);
+                seg(which, gl, t, (size_t) (t->ne[1] - 1) * t->nb[1], t->nb[1]);
+            }
         } else {
             whole(2, gl);
             whole(3, gl);
