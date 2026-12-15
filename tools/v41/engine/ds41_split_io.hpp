@@ -65,6 +65,8 @@ struct Ds41SplitIO {
         kRestored = 0x44545352, // 'RSTD' (network, worker -> master) i32 1 = restored, 0 = not held
         kSnap = 0x50414e53,     // 'SNAP' (network) i32 pos: every stage takes its snapshot (the prompt's end state)
         kSnapRestore = 0x53524e53,   // 'SNRS' (network) every stage goes back to its snapshot
+        kVision = 0x53495656,   // 'VVIS' (network) i32 n, i64 pos[n], f32 rows[n * n_embd]: this request's image rows
+        kVisClear = 0x4c435656, // 'VVCL' (network) no image rows
     };
     std::FILE * w = nullptr;
     std::FILE * r = nullptr;

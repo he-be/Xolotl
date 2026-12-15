@@ -2798,6 +2798,8 @@ int main(int argc, char ** argv) {
             };
             bool ok = true;
             const bool pass_log = std::getenv("STRATA_SPLIT_REPLAY_PASSES") && std::getenv("STRATA_SPLIT_REPLAY_PASSES")[0] == '1';
+            std::vector<float> w_vis_rows;     // the network worker's copy of the master's image rows (set_vision keeps a pointer)
+            std::vector<int64_t> w_vis_pos;
             // STRATA_SPLIT_REPLAY_LOOPS=n: replay the whole record n times in the one process (the first request's
             // warm-up apart from the request itself)
             int loops = std::getenv("STRATA_SPLIT_REPLAY_LOOPS") ? std::max(1, std::atoi(std::getenv("STRATA_SPLIT_REPLAY_LOOPS"))) : 1;
@@ -2853,6 +2855,22 @@ int main(int argc, char ** argv) {
                         break;
                     case Ds41SplitIO::kReqEnd: report(); io.hand_report("worker"); break;
                     case Ds41SplitIO::kFull: pipe.full_import = true; break;
+                    case Ds41SplitIO::kVision: {   // the master's image rows: kept here until the next VVIS / VVCL
+                        if (rb.size() < 4) { ferr = "short VVIS"; ok = false; break; }
+                        int32_t nvr = 0;
+                        std::memcpy(&nvr, rb.data(), 4);
+                        const size_t need = 4 + (size_t) nvr * 8 + (size_t) nvr * (size_t) n_embd * 4;
+                        if (nvr < 0 || rb.size() != need) { ferr = "VVIS size"; ok = false; break; }
+                        w_vis_pos.resize((size_t) nvr);
+                        w_vis_rows.resize((size_t) nvr * (size_t) n_embd);
+                        std::memcpy(w_vis_pos.data(), rb.data() + 4, (size_t) nvr * 8);
+                        std::memcpy(w_vis_rows.data(), rb.data() + 4 + (size_t) nvr * 8, w_vis_rows.size() * 4);
+                        for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).set_vision(w_vis_rows.data(), w_vis_pos.data(), nvr);
+                        break;
+                    }
+                    case Ds41SplitIO::kVisClear:
+                        for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).clear_vision();
+                        break;
                     case Ds41SplitIO::kSnap:
                         if (rb.size() >= 4) for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).snapshot(v[0]);
                         break;
@@ -2898,10 +2916,10 @@ int main(int argc, char ** argv) {
                         break;
                     case Ds41SplitIO::kHello: {   // the network master: same split, same model depth
                         const int sp = pipe.split_layers.empty() ? -1 : pipe.split_layers[0];
-                        const int32_t mine[7] = { sp, n_layer, (int32_t) ctx, PB, S, (int32_t) ER, wide ? 1 : 0 };
-                        const char * names[7] = { "split", "layers", "ctx", "prompt batch", "prefill chunk", "enc replay", "wide prompt" };
-                        if (rb.size() < 32) { ferr = "the master's hello is an older version"; ok = false; break; }
-                        for (int k = 0; k < 7 && ok; ++k)
+                        const int32_t mine[8] = { sp, n_layer, (int32_t) ctx, PB, S, (int32_t) ER, wide ? 1 : 0, a.vision ? 1 : 0 };
+                        const char * names[8] = { "split", "layers", "ctx", "prompt batch", "prefill chunk", "enc replay", "wide prompt", "--vision" };
+                        if (rb.size() < 36) { ferr = "the master's hello is an older version"; ok = false; break; }
+                        for (int k = 0; k < 8 && ok; ++k)
                             if (v[1 + k] != mine[k]) {
                                 ferr = std::string("the master's ") + names[k] + " " + std::to_string(v[1 + k]) + " differs from this worker's " +
                                        std::to_string(mine[k]);
@@ -2928,10 +2946,9 @@ int main(int argc, char ** argv) {
         // STRATA_SPLIT_NET_BACK: connect to the first part's worker now (it may still be loading) and check the split
         if (Ds41SplitIO::get().net_back) {
             Ds41SplitIO & io = Ds41SplitIO::get();
-            if (a.vision) { std::fprintf(stderr, "ds41_generate: STRATA_SPLIT_NET_BACK: --vision is not carried over the network yet\n"); return 1; }
             // the caches' shapes must match (the handoff copies their bytes), and the prompt must be cut the same way
-            const int32_t hv[6] = { n_layer, (int32_t) ctx, PB, S, (int32_t) ER, wide ? 1 : 0 };
-            io.put_call(Ds41SplitIO::kHello, 2, pipe.split_layers.empty() ? -1 : pipe.split_layers[0], hv, 6);
+            const int32_t hv[7] = { n_layer, (int32_t) ctx, PB, S, (int32_t) ER, wide ? 1 : 0, a.vision ? 1 : 0 };
+            io.put_call(Ds41SplitIO::kHello, 3, pipe.split_layers.empty() ? -1 : pipe.split_layers[0], hv, 7);
             if (!io.net_flush()) { std::fprintf(stderr, "ds41_generate: STRATA_SPLIT_NET_BACK: no worker at %s\n", io.net_addr.c_str()); return 1; }
             apply_bias();   // the worker starts from this process's switch
         }
@@ -3534,6 +3551,7 @@ int main(int argc, char ** argv) {
             }
             for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).clear_vision();
             dense.clear_vision();
+            if (net_split) Ds41SplitIO::get().put(Ds41SplitIO::kVisClear, nullptr, 0);
             if (previous_vision && !pool_on) {   // the single park: token-only reuse, an image prompt is never continued
                 hist.clear();
                 live_id.clear();
@@ -3704,12 +3722,21 @@ int main(int argc, char ** argv) {
                 }
                 // every stage of a layer split routes image positions with exp_probs_b_vl, and stage 0 writes the rows
                 for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).set_vision(vis_rows.data(), vis_pos.data(), (int) vis_pos.size());
+                if (net_split) {   // the worker's first stage writes the rows too (and its layers route image positions)
+                    const int32_t nv32 = (int32_t) vis_pos.size();
+                    std::vector<uint8_t> vb(4 + vis_pos.size() * 8 + vis_rows.size() * 4);
+                    std::memcpy(vb.data(), &nv32, 4);
+                    std::memcpy(vb.data() + 4, vis_pos.data(), vis_pos.size() * 8);
+                    std::memcpy(vb.data() + 4 + vis_pos.size() * 8, vis_rows.data(), vis_rows.size() * 4);
+                    Ds41SplitIO::get().put(Ds41SplitIO::kVision, vb.data(), vb.size());
+                }
                 pipe.full_import = true;
                 if (&dense != &pipe.dense(pipe.n_stages() - 1)) dense.set_vision(vis_rows.data(), vis_pos.data(), (int) vis_pos.size());
                 previous_vision = true;
             } else {
                 for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).clear_vision();
                 dense.clear_vision();
+                if (net_split) Ds41SplitIO::get().put(Ds41SplitIO::kVisClear, nullptr, 0);
             }
             pipe.full_import = true;   // a request's first handoff copies the shadow layers whole (restores, new conversation)
             if (Ds41SplitIO::get().rec()) Ds41SplitIO::get().put(Ds41SplitIO::kFull, nullptr, 0);   // (the worker exports it)
