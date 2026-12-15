@@ -5244,7 +5244,12 @@ bool Ds41Dense::begin_continued(const int * tids, int n, int pos0) {
     im.pos0 = pos0;
     im.n = n;
     im.batch = 0;
+    im.rows_mode = false;
     im.span_cap.clear();
+    // as begin(): the pass's compressed-row caps.  A later stage of a layer split starts every pass here and never runs
+    // begin(), so without this its layers ranked over a stale cap - 0 (no compressed rows at all) after passes-only
+    // prompts, the last batch's end after a batch prompt (2026-12-16: serve output broken under --layer-split)
+    span_pass_caps(im, pos0, n, im.pass_cap);
     return im.upload_inputs(tids, n, pos0);
 }
 
