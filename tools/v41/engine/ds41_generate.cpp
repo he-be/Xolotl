@@ -1827,6 +1827,13 @@ int main(int argc, char ** argv) {
             ggml_backend_dev_memory(ggml_backend_get_device(st_be), &fr, &tot);
             const double free_gib = fr / 1073741824.0;
             seed_gib = std::max(0.0, ((double) fr - a.vram_margin_gib * 1073741824.0) / 1073741824.0);
+            // STRATA_STAGE_SLOT_FRAC=a,b,..: the share of the free VRAM each part of a layer split takes for its expert
+            // cache (default 1 each: the first part took every free byte and a later part on the same card got none)
+            if (const char * sf = std::getenv("STRATA_STAGE_SLOT_FRAC"); sf && *sf && pipe.n_stages() > 1) {
+                const char * q = sf;
+                for (int i = 0; i < st && *q; ++i) { while (*q && *q != ',') ++q; if (*q == ',') ++q; }
+                if (*q) seed_gib *= std::max(0.0, std::min(1.0, std::atof(q)));
+            }
             if (st == 0) seed_free = free_gib;
             if (reseed_fixed && !explicit_slots) {
                 if ((int) first_seed_gib.size() <= st) first_seed_gib.resize((size_t) st + 1, -1.0);
