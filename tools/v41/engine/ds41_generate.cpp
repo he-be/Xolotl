@@ -1357,13 +1357,18 @@ int main(int argc, char ** argv) {
     std::vector<int> pv_pred, pv_rank;                 // D3 prefetch: per-token predictions, the ranked union
     std::vector<std::pair<int, int>> pv_score;
     double pv_ms[4] = {0, 0, 0, 0};   // pass_v split: dense (begin/attn_router/finish), tier, taps (read_state), logits
+    double pv_st[2][2] = {};          // a layer split (INSTRUMENT): [dense, tier][first part, later parts] of pv_ms
     long pv_n = 0, pv_tok = 0;
     auto pass_v = [&](const int * toks, int m, int pos) -> bool {
         // D3 (the batched per-class verify tier) is the default: correct (bias-off verify-vs-prefill gate, near-ties
         // only) and faster (verify 167.6 -> ~100 ms/pass).  STRATA_TIER_BATCH=0 = the per-token run_to_dev path.
         static const bool no_tier_batch = [] { const char* v = std::getenv("STRATA_TIER_BATCH"); return v && v[0] == '0'; }();
         double tq = now_ms();
-        auto lap = [&](int i) { const double t = dp_now(); pv_ms[i] += t - tq; tq = t; };
+        auto lap = [&](int i, int ll = -1) {
+            const double t = dp_now(); pv_ms[i] += t - tq;
+            if (ll >= 0 && i < 2) pv_st[i][pipe.enabled() && ll >= pipe.layer_hi(0) ? 1 : 0] += t - tq;
+            tq = t;
+        };
         ++pv_n; pv_tok += m;
         mids.resize((size_t) m * top_k);
         mw.resize((size_t) m * top_k);
@@ -1439,7 +1444,7 @@ int main(int argc, char ** argv) {
             }
             const float * fn = nullptr;
             if (!d.attn_router(l, mids.data(), mw.data(), &fn)) { ferr = d.last_error(); return false; }
-            lap(0);
+            lap(0, l);
             if (d3_src_la2 && rdev && !no_tier_batch && d3_spec > 0 && m <= Ds41MoeTier::kMaxMulti && l + 2 < stage_end) {
                 if (const int * la2 = d.lookahead2_ids()) {
                     // only the NVMe-tier experts among the pass tokens' guesses, scored W - rank summed over the tokens
@@ -1612,7 +1617,7 @@ int main(int argc, char ** argv) {
                     if (!rdev) std::copy(routed1.begin(), routed1.end(), crouted_m.begin() + (size_t) t * n_embd);
                 }
             }
-            lap(1);
+            lap(1, l);
             const bool pv_loop_edge = d.loop_passes() > 1 && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // next != l + 1
             if (passv_fpred && pf_now && l + 1 < stage_end && !pv_loop_edge) {
                 pv_pred.resize((size_t) m * 16);
@@ -1621,7 +1626,7 @@ int main(int argc, char ** argv) {
             } else {
                 if (!d.finish(l, rdev ? nullptr : crouted_m.data())) { ferr = d.last_error(); return false; }
             }
-            lap(0);
+            lap(0, l);
             // STRATA_DFLY2 (one-shot) reads the trunk's caches, not DSpark's main_hidden: no taps
             static const bool dfly_on = !a.serve && std::getenv("STRATA_DFLY2") && *std::getenv("STRATA_DFLY2");
             for (int j = 0; j < 3 && !dfly_on; ++j) {
@@ -3976,7 +3981,7 @@ int main(int argc, char ** argv) {
                 lent_n = 0;
             }
             tier.rebalance_begin_prompt();
-            tier.reset_stats();
+            for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).reset_stats();   // every part's counters (split)
             if (const char* rl = std::getenv("STRATA_ROUTE_LOG")) {   // a turn marker for the route log (see ds41_moe.cpp)
                 if (FILE* f = std::fopen(rl, "a")) { std::fprintf(f, "# turn %d new %d %s\n", n_req, dh, by_step ? "passes" : "batch"); std::fclose(f); }
             }
@@ -4536,7 +4541,7 @@ int main(int argc, char ** argv) {
                 bias_now = true;
                 apply_bias();
             }
-            tier.reset_stats();
+            for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).reset_stats();   // every part's counters (split)
             dense.route_meter(true);
             const double td0 = now_ms();
             int gen = 0, pos = total;
@@ -4554,6 +4559,7 @@ int main(int argc, char ** argv) {
             // decode wall (emit, lookup, rebalance_tick) is reported as "other"
             double sq_ms[3] = {0, 0, 0};
             const double pv0[4] = {pv_ms[0], pv_ms[1], pv_ms[2], pv_ms[3]};
+            const double pvs0[4] = {pv_st[0][0], pv_st[0][1], pv_st[1][0], pv_st[1][1]};
             const double sp0_s0 = pipe.prof_stage[1][0], sp0_h = pipe.prof_handoff[1];
             const long sp0_n = pipe.prof_passes[1];
             if (sp_t >= 0) {
@@ -4867,6 +4873,15 @@ int main(int argc, char ** argv) {
                              100.0 * (double) st.fileg_recurring / (double) st.fileg, st.fwait_ms, st.file_ms);
             std::fprintf(stderr, " (read wall %.2f s, spec %lld issued / %lld used)\n", st.file_ms / 1000.0,
                          (long long) st.spec_issued, (long long) st.spec_hits);
+            // a layer split: the line above is the first part's tier only; each part's own counts (INSTRUMENT)
+            for (int sx = 0; pipe.n_stages() > 1 && sx < pipe.n_stages(); ++sx) {
+                const Ds41MoeStats ps = pipe.tier(sx).stats();
+                std::fprintf(stderr, "serve: stage %d (layers %lld-%lld) experts: %lld hit, %lld cpu, %lld pcie, %lld file, "
+                             "%lld remote; file blocked %.1f ms of %.1f ms; %lld in VRAM\n", sx, (long long) pipe.layer_lo(sx),
+                             (long long) pipe.layer_hi(sx) - 1, (long long) ps.hits, (long long) ps.cpu, (long long) ps.pcie,
+                             (long long) ps.file_tier, (long long) ps.remote, ps.fwait_ms, ps.file_ms,
+                             (long long) pipe.tier(sx).resident());
+            }
             dense.embd_prof_report("decode");
             tier.lru_stat_report("decode");
             vram_ledger_log("decode end");
@@ -4925,6 +4940,9 @@ int main(int argc, char ** argv) {
                     std::fprintf(stderr, "serve: split verify %.0f passes: stage 0 (layers 0-%lld) %.2f ms/pass, handoff %.2f, "
                                  "stage 1+ (dense + tier rest) %.2f ms/pass\n", vn, (long long) pipe.layer_hi(0) - 1, s0, ho,
                                  vt - s0 - ho);
+                    std::fprintf(stderr, "serve: split verify layer loop ms/pass: stage 0 dense %.2f tier %.2f, stage 1+ dense %.2f tier %.2f\n",
+                                 (pv_st[0][0] - pvs0[0]) / vn, (pv_st[1][0] - pvs0[2]) / vn, (pv_st[0][1] - pvs0[1]) / vn,
+                                 (pv_st[1][1] - pvs0[3]) / vn);
                 }
             }
 #endif
