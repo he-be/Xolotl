@@ -1021,6 +1021,9 @@ int main(int argc, char ** argv) {
     static const bool hit_pf_any = std::getenv("STRATA_HIT_PF") != nullptr;
     long long n_head = 0;
     auto head_logits = [&](int row0, int nrows, float * out) -> bool {
+        // STRATA_SPLIT_REPLAY_PART=front: the later stage (and the head behind it) ran nothing - no logits to read; the
+        // replay does not sample, so zeros stand in
+        if (Ds41SplitIO::get().front) { std::fill(out, out + (size_t) nrows * (size_t) nv, 0.0f); ++n_head; return true; }
         if (!ds41_head_logits(pipe, row0, nrows, out, err)) { ferr = err; return false; }
         ++n_head;
         for (int l = 0; hit_pf_any && l < n_layer; ++l)
