@@ -177,7 +177,11 @@ static bool parse_layer_splits(const std::string & layer_split, int64_t n_layers
     }
     if (splits.empty()) { err = "layer-split: empty"; return false; }
     for (size_t i = 0; i < splits.size(); ++i) {
-        if (splits[i] <= 0 || splits[i] >= (int) n_layers) {
+        // STRATA_SPLIT_REPLAY_PART=front may put the last boundary at n_layers: the first part then runs every layer
+        // (the one-machine config on the same record) and the empty later stage only consumes the handoffs
+        const bool front_all = i + 1 == splits.size() && splits[i] == (int) n_layers && Ds41SplitIO::get().rep() &&
+                               Ds41SplitIO::get().front;
+        if (splits[i] <= 0 || (splits[i] >= (int) n_layers && !front_all)) {
             err = "layer-split: boundary out of range";
             return false;
         }
@@ -388,6 +392,7 @@ bool ds41_build_pipeline(const std::string & model, const std::string & layer_sp
     std::fprintf(stderr, "\n");
     for (size_t i = 0; i < splits.size(); ++i) {
         if (Ggeo.split_boundary_ok(splits[i])) continue;
+        if (splits[i] == (int) TG.n_layers) continue;   // front replay of every layer (parse_layer_splits): no handoff runs
         int best = splits[i];
         int best_d = (int) TG.n_layers;
         for (int b : valid_bounds) {
