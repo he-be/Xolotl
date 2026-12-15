@@ -392,6 +392,18 @@ void push_to_host(const HostPush& p, void* stream) {
     check("push_to_host");
 }
 
+// STRATA_GPU_KEEPWARM (ds41): one 32-thread block that spins `cycles` SM clocks - a low-priority stream keeps the card
+// busy so a bursty decode does not drop the memory clock (Windows: P3 7001 / P5 810 MHz vs 15801 in P1, 2026-12-15).
+__global__ void gpu_spin_kernel(long long cycles) {
+    const long long t0 = clock64();
+    while (clock64() - t0 < cycles) {}
+}
+
+void gpu_spin(void* stream, long long cycles) {
+    gpu_spin_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(cycles);
+    check("gpu_spin");
+}
+
 void* host_dev_ptr(void* host) {
     void* d = nullptr;
     if (cudaHostGetDevicePointer(&d, host, 0) != cudaSuccess) {

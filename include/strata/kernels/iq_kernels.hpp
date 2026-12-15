@@ -188,6 +188,8 @@ struct HostPush {
 void push_to_host(const HostPush& p, void* stream);
 /// The device address of pinned host memory (cudaHostGetDevicePointer), or nullptr.
 void* host_dev_ptr(void* host);
+/// STRATA_GPU_KEEPWARM: one block spinning `cycles` SM clocks on `stream` (a load that holds the card's clocks up).
+void gpu_spin(void* stream, long long cycles);
 
 /// A770 port (STRATA_PF_XMX=2): up to kXmxGroupMax experts' products in one XMX launch, the weights decoded from the
 /// quantized rows into local memory.  Expert i: Y_i[cnt[i]][N] = X_i . W_i^T (X FP16, Y FP32, rows back to back).

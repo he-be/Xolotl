@@ -426,6 +426,17 @@ struct Ds41Dense::Impl {
     bool rb_hook = false;
     RbHook rb_route_hook {}, rb_pred_hook {};
     volatile int32_t * rb_flag_route = nullptr, * rb_flag_pred = nullptr;
+    // STRATA_RB_PUSH=1 (opt-in): the multi-row passes' readbacks (a DSpark verify: fn / ids / wts, the route meter's
+    // exact ids / weights, the next layer's prediction) written into a pinned packet by a kernel (push_to_host) behind
+    // the graph, the host spinning on a flag - no D2H copy.  Windows (WDDM) queues a D2H behind every H2D in flight on
+    // ANY stream of the context: 25 KB took 889 us under a 12 MiB-copy H2D stream vs 85 us alone, while a kernel's
+    // write into mapped memory took 95 us (e3/h2dcontend/synclat2/3, 2026-12-15) - and the tier's PCIe share and the
+    // D3 prefetch keep an H2D in flight through most of a verify pass.
+    ggml_backend_buffer_t rbp_buf = nullptr;
+    char * rbp_h = nullptr, * rbp_d = nullptr;   // host base, its device address
+    float * rbp_fn = nullptr, * rbp_wts = nullptr, * rbp_xwts = nullptr;
+    int32_t * rbp_ids = nullptr, * rbp_xids = nullptr, * rbp_pred = nullptr;
+    volatile int32_t * rbp_flag = nullptr;
     // STRATA_HIT_FAST=3 (set_hit_hook): per layer, the tier's launch behind the routing readback (null: none)
     struct HitHook { Ds41Dense::HitLaunch launch = nullptr; void * ud = nullptr; Impl * im = nullptr; };
     std::vector<HitHook> hit_hooks;
@@ -550,6 +561,7 @@ struct Ds41Dense::Impl {
         if (ev_pred) ggml_backend_event_free(ev_pred);
         if (ev_route) ggml_backend_event_free(ev_route);
         if (rb_buf) ggml_backend_buffer_free(rb_buf);
+        if (rbp_buf) ggml_backend_buffer_free(rbp_buf);
         if (embd_buf) ggml_backend_buffer_free(embd_buf);
         if (nbuf) ggml_backend_buffer_free(nbuf);
         if (nctx) ggml_free(nctx);
@@ -1095,6 +1107,30 @@ static bool rb_wait(Ds41Dense::Impl & im, volatile int32_t * flag) {
     }
     std::atomic_thread_fence(std::memory_order_acquire);
     return true;
+}
+
+// STRATA_RB_PUSH: k arrays of 4-byte words from the card into the packet (dst = host addresses inside it), the flag
+// set by the last kernel; the host waits the flag (the stream's earlier work - the graph - is done when it is set).
+static bool rbp_push_wait(Ds41Dense::Impl & im, int k, const void * const * src, void * const * dst, const int * words) {
+#ifdef DS41_HAVE_SK
+    if (!im.rbp_h || k < 1) return false;
+    void * st = ggml_backend_cuda_get_stream(im.backend);
+    auto dev = [&](const volatile void * h) { return (void *) (im.rbp_d + ((const volatile char *) h - im.rbp_h)); };
+    *im.rbp_flag = 0;
+    std::atomic_thread_fence(std::memory_order_release);
+    for (int i = 0; i < k; i += strata::kernels::kHostPushMax) {
+        strata::kernels::HostPush p {};
+        for (int j = i; j < k && j < i + strata::kernels::kHostPushMax; ++j) {
+            p.src[p.n] = src[j]; p.dst[p.n] = dev(dst[j]); p.words[p.n] = words[j]; ++p.n;
+        }
+        p.flag = i + strata::kernels::kHostPushMax >= k ? (int32_t *) dev(im.rbp_flag) : nullptr;
+        strata::kernels::push_to_host(p, st);
+    }
+    return rb_wait(im, im.rbp_flag);
+#else
+    (void) im; (void) k; (void) src; (void) dst; (void) words;
+    return false;
+#endif
 }
 
 bool Ds41Dense::Impl::compute(ggml_cgraph * gf, bool cached, bool async) {
@@ -3234,6 +3270,29 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
                 ggml_backend_cuda_register_host_buffer(im.host_xwts.data(), im.host_xwts.size() * 4);
             }
         }
+#ifdef DS41_HAVE_SK
+        if (!im.cpu && std::getenv("STRATA_RB_PUSH") && std::getenv("STRATA_RB_PUSH")[0] == '1' && !im.rbp_buf) {
+            auto up = [](size_t b) { return (b + 255) & ~(size_t) 255; };
+            const size_t mr = (size_t) Ds41Dense::kMaxRows, nu = (size_t) im.NU;
+            const size_t o_ids = up(mr * (size_t) D * 4), o_wts = o_ids + up(mr * nu * 4), o_xids = o_wts + up(mr * nu * 4);
+            const size_t o_xwts = o_xids + up(mr * nu * 4), o_pred = o_xwts + up(mr * nu * 4), o_flag = o_pred + up(mr * 16 * 4);
+            im.rbp_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), o_flag + 256);
+            if (im.rbp_buf && ggml_backend_buffer_get_type(im.rbp_buf) != ggml_backend_cuda_host_buffer_type()) {
+                ggml_backend_buffer_free(im.rbp_buf);
+                im.rbp_buf = nullptr;
+            }
+            char * b = im.rbp_buf ? (char *) ggml_backend_buffer_get_base(im.rbp_buf) : nullptr;
+            char * db = b ? (char *) strata::kernels::host_dev_ptr(b) : nullptr;
+            if (db) {
+                im.rbp_h = b; im.rbp_d = db;
+                im.rbp_fn = (float *) b; im.rbp_ids = (int32_t *) (b + o_ids); im.rbp_wts = (float *) (b + o_wts);
+                im.rbp_xids = (int32_t *) (b + o_xids); im.rbp_xwts = (float *) (b + o_xwts); im.rbp_pred = (int32_t *) (b + o_pred);
+                im.rbp_flag = (volatile int32_t *) (b + o_flag);
+            }
+            std::fprintf(stderr, "ds41_dense: STRATA_RB_PUSH: %s\n", im.rbp_h ? "multi-row readbacks written by a kernel, the host spins on a flag"
+                                                                            : "OFF (no mapped pinned packet)");
+        }
+#endif
         if (!im.cpu && pin_rb()) {
             auto up = [](size_t b) { return (b + 255) & ~(size_t) 255; };
             const size_t mr = (size_t) Ds41Dense::kMaxRows;
@@ -4203,6 +4262,33 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
     const bool pin = im.rb_fn && n <= Ds41Dense::kMaxRows && !im.o_xids;
     float * h_fn = pin ? im.rb_fn : im.host_fn.data(), * h_wts = pin ? im.rb_wts : im.host_wts.data();
     int32_t * h_ids = pin ? im.rb_ids : im.host_ids.data();
+    // STRATA_RB_PUSH: a multi-row pass's readbacks by a kernel into the packet (no lookahead readbacks to add)
+    const bool la_want = (im.o_la && n <= kLaMaxCols && la_next_ok(im, il)) || (im.o_la2 && n <= kLaMaxCols && la_layer_ok(im, il + 2));
+    if (!hooked && !tail && im.rbp_h && n > 1 && n <= Ds41Dense::kMaxRows && (cached || mcached) && dense_async() && !la_want &&
+        ggml_is_contiguous(im.o_fn) && ggml_is_contiguous(im.o_ids) && ggml_is_contiguous(im.o_wts) &&
+        (!im.o_xids || (ggml_is_contiguous(im.o_xids) && ggml_is_contiguous(im.o_xwts)))) {
+        const void * src[5] = { im.o_fn->data, im.o_ids->data, im.o_wts->data, im.o_xids ? im.o_xids->data : nullptr,
+                                im.o_xwts ? im.o_xwts->data : nullptr };
+        void * dst[5] = { im.rbp_fn, im.rbp_ids, im.rbp_wts, im.rbp_xids, im.rbp_xwts };
+        const int words[5] = { (int) (im.D * n), (int) (im.NU * n), (int) (im.NU * n), (int) (im.NU * n), (int) (im.NU * n) };
+        if (!rbp_push_wait(im, im.o_xids ? 5 : 3, src, dst, words)) { if (im.err.empty()) im.err = "STRATA_RB_PUSH: readback"; return false; }
+        im.la_ok = im.la2_ok = false;
+        if (late) {
+            ggml_cgraph * gs = pass_graph(im, Impl::GKey { il, 21, 0, n, -1, im.lp_key(il) }, [&](ggml_context * c) { return build_shexp_late(im, c, il, n); });
+            if (!im.compute(gs, true, true)) return false;
+        }
+        if (im.o_xids) {   // meter_add compares host_ids (the picks) with host_xids / host_xwts (exact)
+            std::memcpy(im.host_ids.data(), im.rbp_ids, (size_t) (im.NU * n) * 4);
+            std::memcpy(im.host_xids.data(), im.rbp_xids, (size_t) (im.NU * n) * 4);
+            std::memcpy(im.host_xwts.data(), im.rbp_xwts, (size_t) (im.NU * n) * 4);
+            meter_add(im, 0, n);
+        }
+        std::memcpy(ids, im.rbp_ids, (size_t) (im.NU * n) * 4);
+        std::memcpy(wts, im.rbp_wts, (size_t) (im.NU * n) * 4);
+        *fn_host = im.rbp_fn;
+        if (fn_dev) *fn_dev = im.o_fn;
+        return true;
+    }
     if (!hooked) {
         ggml_backend_tensor_get_async(im.backend, im.o_fn, h_fn, 0, (size_t) (im.D * n) * 4);
         ggml_backend_tensor_get_async(im.backend, im.o_ids, h_ids, 0, (size_t) (im.NU * n) * 4);
@@ -4285,6 +4371,14 @@ bool Ds41Dense::predict_multi(int il, int * top_ids) {
     o = im.predict_out_n[{ il, (int) n }];
     if (dense_async() && im.rb_pred && n <= Ds41Dense::kMaxRows && ggml_is_contiguous(o)) {
         if (!im.compute(it->second, true, true)) return false;
+        if (im.rbp_h && n > 1) {   // STRATA_RB_PUSH: the prediction by a kernel into the packet, no D2H copy
+            const void * src[1] = { o->data };
+            void * dst[1] = { im.rbp_pred };
+            const int words[1] = { (int) (16 * n) };
+            if (!rbp_push_wait(im, 1, src, dst, words)) { if (im.err.empty()) im.err = "STRATA_RB_PUSH: prediction"; return false; }
+            std::memcpy(top_ids, im.rbp_pred, (size_t) (16 * n) * 4);
+            return true;
+        }
         ggml_backend_tensor_get_async(im.backend, o, im.rb_pred, 0, (size_t) (16 * n) * 4);
         ggml_backend_synchronize(im.backend);
         std::memcpy(top_ids, im.rb_pred, (size_t) (16 * n) * 4);
@@ -4350,6 +4444,14 @@ bool Ds41Dense::finish_predict_multi(int il, const float * routed_sum, int next_
     ggml_tensor * o = im.fpredict_out_n[{ next_il, (int) n }];
     if (dense_async() && im.rb_pred && n <= Ds41Dense::kMaxRows && ggml_is_contiguous(o)) {
         if (!im.compute(it->second, true, true)) return false;
+        if (im.rbp_h && n > 1) {   // STRATA_RB_PUSH: the prediction by a kernel into the packet, no D2H copy
+            const void * src[1] = { o->data };
+            void * dst[1] = { im.rbp_pred };
+            const int words[1] = { (int) (16 * n) };
+            if (!rbp_push_wait(im, 1, src, dst, words)) { if (im.err.empty()) im.err = "STRATA_RB_PUSH: prediction"; return false; }
+            std::memcpy(top_ids, im.rbp_pred, (size_t) (16 * n) * 4);
+            return true;
+        }
         ggml_backend_tensor_get_async(im.backend, o, im.rb_pred, 0, (size_t) (16 * n) * 4);
         ggml_backend_synchronize(im.backend);
         std::memcpy(top_ids, im.rb_pred, (size_t) (16 * n) * 4);

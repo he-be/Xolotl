@@ -66,7 +66,9 @@
 
 #ifdef STRATA_ENABLE_CUDA
 #include <cuda_runtime.h>
+#include <nvtx3/nvToolsExt.h>
 #include "ggml-cuda.h"
+#include "strata/kernels/iq_kernels.hpp"   // gpu_spin (STRATA_GPU_KEEPWARM)
 #include "strata/platform/memory.hpp"
 #endif
 
@@ -1124,6 +1126,9 @@ int main(int argc, char ** argv) {
     float * rdev1 = (!mc.cpu_only && !std::getenv("STRATA_DEC_HOSTSUM")) ? pipe.dense(0).routed_dev() : nullptr;
     double dp[6] = {0, 0, 0, 0, 0, 0};
     long dp_n = 0;
+    double sd_ms[2][2] = {};   // a layer split, decode steps (INSTRUMENT): [layer wall, tier][first part, later parts]
+    long sd_n = 0;
+    struct SdAdd { double & acc; double t0; ~SdAdd() { acc += now_ms() - t0; } };
     auto step = [&](int tok, int pos) -> bool {   // one token through every layer; logits via dense.logits
         double ta = dprof ? dp_now() : 0;
         if (dump_main) {
@@ -1152,6 +1157,8 @@ int main(int argc, char ** argv) {
         int32_t top16[16];
         bool have_pred = false;
         auto one_layer = [&](int l) -> bool {
+            const int sdi = pipe.enabled() && l >= pipe.layer_hi(0) ? 1 : 0;
+            SdAdd sd_wall{ sd_ms[0][sdi], dp_now() };
             Ds41Dense & d = ds41_dense_for(pipe, l);
             Ds41MoeTier & t = ds41_tier_for(pipe, l);
             const int stage_end = (int) pipe.layer_hi(ds41_stage_for_layer(pipe, l));
@@ -1224,9 +1231,11 @@ int main(int argc, char ** argv) {
             if (g_imat.on()) g_imat.add(l, 1, top_k, n_embd, fn, ids1.data(), TG);   // STRATA_IMATRIX_OUT
             // STRATA_ATTN_TAIL=2: the dense half's tail graph goes out from inside the tier, right after its card side
             if (attn_tail2 && rdev) t.set_after_gpu([&d, l] { d.queue_tail(l); });
+            const double st0 = dp_now();
             const bool tok_ok = rdev ? t.run_to_dev(l, ids1.data(), w1.data(), fn, rdev, x_dev_dec ? d.batch_fn_dev() : nullptr)
                                      : t.run(l, ids1.data(), w1.data(), fn, routed1.data());
             if (attn_tail2 && rdev) t.set_after_gpu(nullptr);
+            sd_ms[1][sdi] += dp_now() - st0;
             if (!tok_ok) { ferr = "tier.run failed"; return false; }
             if (dprof) { const double t1 = dp_now(); dp[3] += t1 - ta; ta = t1; }
             const float * rsum = rdev ? nullptr : routed1.data();
@@ -1296,6 +1305,7 @@ int main(int argc, char ** argv) {
                 }
                 return one_layer(l);
             }, ferr)) return false;
+        ++sd_n;
         if (dprof && ++dp_n % 64 == 0)
             std::fprintf(stderr, "decode step ms/token: begin %.2f predict %.2f attn_router %.2f tier %.2f finish %.2f spec %.2f (%ld steps)\n",
                          dp[0] / dp_n, dp[1] / dp_n, dp[2] / dp_n, dp[3] / dp_n, dp[4] / dp_n, dp[5] / dp_n, dp_n);
@@ -1388,6 +1398,13 @@ int main(int argc, char ** argv) {
         static_assert(kD3PfRows <= Ds41MoeTier::kMaxMulti, "the prefetch is consumed by ONE tier call per layer");
         bool pv_pred_ready = false;
         auto pv_layer = [&](int l) -> bool {
+#ifdef STRATA_ENABLE_CUDA
+            // STRATA_NVTX=1 (INSTRUMENT): one nsys range per verify layer, named by the part of a layer split it runs in
+            static const bool nvtx_on = std::getenv("STRATA_NVTX") != nullptr;
+            struct NvtxRange { bool on; ~NvtxRange() { if (on) nvtxRangePop(); } };
+            if (nvtx_on) nvtxRangePushA(pipe.enabled() && l >= pipe.layer_hi(0) ? "pv-s1" : "pv-s0");
+            NvtxRange nvtx_r{ nvtx_on };
+#endif
             Ds41Dense & d = ds41_dense_for(pipe, l);
             Ds41MoeTier & tr = ds41_tier_for(pipe, l);
             const int stage_end = (int) pipe.layer_hi(ds41_stage_for_layer(pipe, l));
@@ -1600,6 +1617,11 @@ int main(int argc, char ** argv) {
                 // once), not m run_to_dev calls.  Split at Ds41MoeTier::kMaxMulti (16: a depth-4 pass and a 16-row
                 // lookup verify / prompt pass are one call each).
                 constexpr int kMM = Ds41MoeTier::kMaxMulti;
+#ifdef STRATA_ENABLE_CUDA
+                static const bool nvtx_t = std::getenv("STRATA_NVTX") != nullptr;
+                if (nvtx_t) nvtxRangePushA(pipe.enabled() && l >= pipe.layer_hi(0) ? "tier-s1" : "tier-s0");
+                struct NvtxT { bool on; ~NvtxT() { if (on) nvtxRangePop(); } } nvtx_tr{ nvtx_t };
+#endif
                 for (int off = 0; off < m; off += kMM) {
                     const int chunk = std::min(kMM, m - off);
                     if (!tr.run_multi_to_dev(l, chunk, mids.data() + (size_t) off * top_k, mw.data() + (size_t) off * top_k,
@@ -2642,6 +2664,28 @@ int main(int argc, char ** argv) {
         std::printf("READY %d stop\n", ctxv);
         std::fflush(stdout);
         std::fprintf(stderr, "serve: ready (ctx %d, prefill chunk %d)\n", ctxv, NP);
+#ifdef STRATA_ENABLE_CUDA
+        // STRATA_GPU_KEEPWARM=<cycles> (opt-in, e.g. 300000): a thread keeps one 32-thread block spinning on the lowest-
+        // priority stream of the LAST part's card, in this process's own context (a second process's load is time-sliced
+        // against the engine: dense x3.4 measured 2026-12-15), so a bursty decode keeps the memory clock up.
+        if (const char * kw = std::getenv("STRATA_GPU_KEEPWARM"); kw && std::atoll(kw) > 0) {
+            const long long cyc = std::atoll(kw);
+            const int kdev = pipe.stages.back().cuda_device;
+            std::thread([cyc, kdev] {
+                cudaSetDevice(kdev);
+                int lo = 0, hi = 0;
+                cudaDeviceGetStreamPriorityRange(&lo, &hi);   // lo = the least priority (the larger number)
+                cudaStream_t s = nullptr;
+                if (cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, lo) != cudaSuccess) return;
+                for (;;) {
+                    for (int i = 0; i < 4; ++i) strata::kernels::gpu_spin(s, cyc);
+                    cudaStreamSynchronize(s);
+                }
+            }).detach();
+            std::fprintf(stderr, "serve: STRATA_GPU_KEEPWARM: one block spinning %lld cycles per launch on device %d (lowest priority)\n",
+                         cyc, kdev);
+        }
+#endif
         // per-request decode biases (GEN keys route_bias= / route_bias_file=, from the server's "strata_tune"): a request
         // that names neither gets the --route-bias / --route-bias-file the engine started with, so one server can answer
         // exact-routing requests (both 0) beside the fast default without a restart.  apply_bias() writes zeros over a
@@ -4560,6 +4604,8 @@ int main(int argc, char ** argv) {
             double sq_ms[3] = {0, 0, 0};
             const double pv0[4] = {pv_ms[0], pv_ms[1], pv_ms[2], pv_ms[3]};
             const double pvs0[4] = {pv_st[0][0], pv_st[0][1], pv_st[1][0], pv_st[1][1]};
+            const double sds0[4] = {sd_ms[0][0], sd_ms[0][1], sd_ms[1][0], sd_ms[1][1]};
+            const long sdn0 = sd_n;
             const double sp0_s0 = pipe.prof_stage[1][0], sp0_h = pipe.prof_handoff[1];
             const long sp0_n = pipe.prof_passes[1];
             if (sp_t >= 0) {
@@ -4881,6 +4927,12 @@ int main(int argc, char ** argv) {
                              (long long) pipe.layer_hi(sx) - 1, (long long) ps.hits, (long long) ps.cpu, (long long) ps.pcie,
                              (long long) ps.file_tier, (long long) ps.remote, ps.fwait_ms, ps.file_ms,
                              (long long) pipe.tier(sx).resident());
+            }
+            if (pipe.enabled() && sd_n > sdn0) {   // the decode steps (1 token each: no DSpark, or its plain steps)
+                const double sn = (double) (sd_n - sdn0);
+                std::fprintf(stderr, "serve: split step %ld steps ms/step: stage 0 layers %.2f (tier %.2f), stage 1+ layers %.2f (tier %.2f)\n",
+                             sd_n - sdn0, (sd_ms[0][0] - sds0[0]) / sn, (sd_ms[1][0] - sds0[2]) / sn,
+                             (sd_ms[0][1] - sds0[1]) / sn, (sd_ms[1][1] - sds0[3]) / sn);
             }
             dense.embd_prof_report("decode");
             tier.lru_stat_report("decode");
