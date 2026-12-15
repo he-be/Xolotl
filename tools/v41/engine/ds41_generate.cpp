@@ -2746,7 +2746,15 @@ int main(int argc, char ** argv) {
                 for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).reset_stats();
             };
             bool ok = true;
-            while (ok && io.next(tag, rb)) {
+            const bool pass_log = std::getenv("STRATA_SPLIT_REPLAY_PASSES") && std::getenv("STRATA_SPLIT_REPLAY_PASSES")[0] == '1';
+            // STRATA_SPLIT_REPLAY_LOOPS=n: replay the whole record n times in the one process (the first request's
+            // warm-up apart from the request itself)
+            int loops = std::getenv("STRATA_SPLIT_REPLAY_LOOPS") ? std::max(1, std::atoi(std::getenv("STRATA_SPLIT_REPLAY_LOOPS"))) : 1;
+            for (;;) {
+                if (ok && io.next(tag, rb)) {} else if (ok && --loops > 0 && std::fseek(io.r, 0, SEEK_SET) == 0) {
+                    std::fprintf(stderr, "replay: the record again (%d more)\n", loops - 1);
+                    continue;
+                } else break;
                 const int32_t * v = (const int32_t *) rb.data();
                 switch (tag) {
                     case Ds41SplitIO::kFeed: {
@@ -2760,7 +2768,15 @@ int main(int argc, char ** argv) {
                     }
                     case Ds41SplitIO::kStep: ok = step(v[0], v[1]); ++calls[1]; break;
                     case Ds41SplitIO::kPassM: ok = pass_m(v + 2, v[0], v[1]); ++calls[2]; break;
-                    case Ds41SplitIO::kPassV: ok = pass_v(v + 2, v[0], v[1]); ++calls[3]; break;
+                    case Ds41SplitIO::kPassV: {
+                        const double d0 = pv_st[0][P], t0 = pv_st[1][P];
+                        ok = pass_v(v + 2, v[0], v[1]);
+                        ++calls[3];
+                        if (pass_log)   // STRATA_SPLIT_REPLAY_PASSES=1: every verify pass's dense / tier
+                            std::fprintf(stderr, "replay: pass r%d.%ld m %d pos %d dense %.2f tier %.2f\n", nreq, calls[3], v[0], v[1],
+                                         pv_st[0][P] - d0, pv_st[1][P] - t0);
+                        break;
+                    }
                     case Ds41SplitIO::kOpen: ok = open_cache(); break;
                     case Ds41SplitIO::kRelease:
                         for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache();
