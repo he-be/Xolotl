@@ -1617,6 +1617,15 @@ int main(int argc, char ** argv) {
             // only (verify + prompts <= 768 tokens).  Written at exit: "X41IMAT1", i32 n_layers, n_experts, n_embd, then per
             // (layer, expert) with a count: i32 layer, i32 expert, f64 count, f32[n_embd] sums.
             if (g_imat.on()) g_imat.add(l, m, top_k, n_embd, fn, mids.data(), TG);
+            // STRATA_VROUTE_DUMP=<file> (measurement only): the decode-side passes' routing, in STRATA_ROUTE_DUMP's
+            // format - header {layer, -1, m} (int32), then m*top_k ids (int32) and m*top_k weights (f32)
+            if (static FILE * vdump = std::getenv("STRATA_VROUTE_DUMP") ? std::fopen(std::getenv("STRATA_VROUTE_DUMP"), "wb") : nullptr; vdump) {
+                const int32_t hdr[3] = { (int32_t) l, -1, (int32_t) m };
+                std::fwrite(hdr, sizeof hdr, 1, vdump);
+                std::fwrite(mids.data(), sizeof(int32_t), (size_t) m * top_k, vdump);
+                std::fwrite(mw.data(), sizeof(float), (size_t) m * top_k, vdump);
+                std::fflush(vdump);
+            }
             if (rdev && !no_tier_batch) {
                 // D3: ONE batched per-class tier call for the pass's m tokens (the union of their experts is served
                 // once), not m run_to_dev calls.  Split at Ds41MoeTier::kMaxMulti (16: a depth-4 pass and a 16-row
@@ -2738,6 +2747,8 @@ int main(int argc, char ** argv) {
                         const double tf = now_ms();
                         ok = feed(v + 2, v[0], v[1], [](int) {}, nullptr);
                         feed_ms += now_ms() - tf;
+                        // the expert counts below are the decode's (the prompt batch's misses would swamp the hit rate)
+                        for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).reset_stats();
                         ++calls[0];
                         break;
                     }
