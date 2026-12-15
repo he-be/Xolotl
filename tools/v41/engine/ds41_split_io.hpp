@@ -59,6 +59,7 @@ struct Ds41SplitIO {
         kBias = 0x53414942,     // 'BIAS' (network) f32 bias_now, route_bias, route_bias_file, route_bias_remote: apply_bias
         kRsel = 0x4c455352,     // 'RSEL' (network) i32 protect, pool: set_route_select
         kOpened = 0x444e504f,   // 'OPND' (network, worker -> master) the worker's open_cache is done
+        kPbcap = 0x50434250,    // 'PBCP' (network) i32 the master's prompt batch width for the next FEED (its VRAM decides)
     };
     std::FILE * w = nullptr;
     std::FILE * r = nullptr;

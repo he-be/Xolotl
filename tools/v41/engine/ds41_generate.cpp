@@ -2065,6 +2065,10 @@ int main(int argc, char ** argv) {
     };
     auto feed = [&](const int * ids, int n, int pos0, const std::function<void(int)> & progress,
                     std::vector<float> * all_logits) -> bool {
+        if (Ds41SplitIO::get().net_back && Ds41SplitIO::get().depth == 0) {   // the worker must cut the prompt the same way
+            const int32_t pc = pb_cap;
+            Ds41SplitIO::get().put(Ds41SplitIO::kPbcap, &pc, 4);
+        }
         Ds41SplitCall split_call(Ds41SplitIO::kFeed, n, pos0, ids, n);   // STRATA_SPLIT_RECORD
         feed_stopped = -1;
         for (int c0 = 0; c0 < n; ) {
@@ -2738,7 +2742,7 @@ int main(int argc, char ** argv) {
         // each request's later-stage figures, exit.  No sampling, no DSpark drafting: the passes are the recorded ones.
         if (Ds41SplitIO::get().drives()) {
             Ds41SplitIO & io = Ds41SplitIO::get();
-            const int S = io.front ? 0 : pipe.n_stages() - 1;   // the part replayed
+            const int RS = io.front ? 0 : pipe.n_stages() - 1;   // the part replayed
             const int P = io.front ? 0 : 1;                       // its index in pv_st
             std::vector<uint8_t> rb;
             uint32_t tag = 0;
@@ -2751,7 +2755,7 @@ int main(int argc, char ** argv) {
             long sd_nb = sd_n;
             for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).reset_stats();
             auto report = [&]() {
-                const Ds41MoeStats ps = pipe.tier(S).stats();
+                const Ds41MoeStats ps = pipe.tier(RS).stats();
                 const double vn = (double) std::max(1L, pv_n - pv_nb), sn = (double) std::max(1L, sd_n - sd_nb);
                 std::fprintf(stderr, "replay: request %d: %ld feed (%.0f ms), %ld verify passes (%.2f tokens/pass), %ld steps, %ld m-passes; "
                              "%.1f s\n", nreq, calls[0], feed_ms, pv_n - pv_nb, (double) (pv_tok - pv_tb) / vn, sd_n - sd_nb, calls[2],
@@ -2763,7 +2767,7 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "replay: %s stage experts: %lld hit, %lld cpu, %lld pcie, %lld file, %lld remote; %lld in VRAM\n",
                              io.front ? "first" : "later",
                              (long long) ps.hits, (long long) ps.cpu, (long long) ps.pcie, (long long) ps.file_tier, (long long) ps.remote,
-                             (long long) pipe.tier(S).resident());
+                             (long long) pipe.tier(RS).resident());
                 ++nreq;
                 calls[0] = calls[1] = calls[2] = calls[3] = 0;
                 feed_ms = 0;
@@ -2829,6 +2833,10 @@ int main(int argc, char ** argv) {
                         break;
                     case Ds41SplitIO::kReqEnd: report(); io.hand_report("worker"); break;
                     case Ds41SplitIO::kFull: pipe.full_import = true; break;
+                    case Ds41SplitIO::kPbcap:   // the master's cut of the next prompt (its free VRAM chose it)
+                        if (rb.size() < 4 || v[0] < 1 || v[0] > PB) { ferr = "prompt batch " + std::to_string(rb.size() >= 4 ? v[0] : -1) + " > this worker's " + std::to_string(PB); ok = false; }
+                        else pb_cap = v[0];
+                        break;
                     case Ds41SplitIO::kBias: {   // the network master's apply_bias: the same switch on this machine's sets
                         float bv[4] = { 0, 0, 0, 0 };
                         std::memcpy(bv, rb.data(), std::min(rb.size(), sizeof(bv)));
@@ -2847,13 +2855,17 @@ int main(int argc, char ** argv) {
                         break;
                     case Ds41SplitIO::kHello: {   // the network master: same split, same model depth
                         const int sp = pipe.split_layers.empty() ? -1 : pipe.split_layers[0];
-                        if (rb.size() < 16 || v[1] != sp || v[2] != n_layer || v[3] != (int32_t) ctx) {
-                            ferr = "the master's split " + std::to_string(rb.size() >= 16 ? v[1] : -1) + " / layers " +
-                                   std::to_string(rb.size() >= 16 ? v[2] : -1) + " / ctx " + std::to_string(rb.size() >= 16 ? v[3] : -1) +
-                                   " differ from this worker's " + std::to_string(sp) + " / " + std::to_string(n_layer) + " / " +
-                                   std::to_string((long long) ctx);
-                            ok = false;
-                        } else std::fprintf(stderr, "split net: master hello (split %d, %d layers, ctx %d)\n", v[1], v[2], v[3]);
+                        const int32_t mine[7] = { sp, n_layer, (int32_t) ctx, PB, S, (int32_t) ER, wide ? 1 : 0 };
+                        const char * names[7] = { "split", "layers", "ctx", "prompt batch", "prefill chunk", "enc replay", "wide prompt" };
+                        if (rb.size() < 32) { ferr = "the master's hello is an older version"; ok = false; break; }
+                        for (int k = 0; k < 7 && ok; ++k)
+                            if (v[1 + k] != mine[k]) {
+                                ferr = std::string("the master's ") + names[k] + " " + std::to_string(v[1 + k]) + " differs from this worker's " +
+                                       std::to_string(mine[k]);
+                                ok = false;
+                            }
+                        if (ok) std::fprintf(stderr, "split net: master hello (split %d, %d layers, ctx %d, prompt batch %d, chunk %d, enc replay %d)\n",
+                                             v[1], v[2], v[3], v[4], v[5], v[6]);
                         break;
                     }
                     case Ds41SplitIO::kHandoff:   // the first part alone: a pass that did not reach the split's sync
@@ -2874,8 +2886,9 @@ int main(int argc, char ** argv) {
         if (Ds41SplitIO::get().net_back) {
             Ds41SplitIO & io = Ds41SplitIO::get();
             if (a.vision) { std::fprintf(stderr, "ds41_generate: STRATA_SPLIT_NET_BACK: --vision is not carried over the network yet\n"); return 1; }
-            const int32_t hv[2] = { n_layer, (int32_t) ctx };   // the caches' shapes must match: the handoff copies their bytes
-            io.put_call(Ds41SplitIO::kHello, 1, pipe.split_layers.empty() ? -1 : pipe.split_layers[0], hv, 2);
+            // the caches' shapes must match (the handoff copies their bytes), and the prompt must be cut the same way
+            const int32_t hv[6] = { n_layer, (int32_t) ctx, PB, S, (int32_t) ER, wide ? 1 : 0 };
+            io.put_call(Ds41SplitIO::kHello, 2, pipe.split_layers.empty() ? -1 : pipe.split_layers[0], hv, 6);
             if (!io.net_flush()) { std::fprintf(stderr, "ds41_generate: STRATA_SPLIT_NET_BACK: no worker at %s\n", io.net_addr.c_str()); return 1; }
             apply_bias();   // the worker starts from this process's switch
         }
