@@ -1,6 +1,7 @@
 #include "ds41_pipeline.hpp"
 
 #include "ds41_geometry.hpp"
+#include "ds41_split_io.hpp"
 
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -229,6 +230,25 @@ bool Ds41Pipeline::sync_handoff_between(int from_stage, int to_stage, int col0, 
 #ifdef STRATA_ENABLE_CUDA
     cudaSetDevice(dev1);
 #endif
+    Ds41SplitIO & sio = Ds41SplitIO::get();
+    if (sio.rep() && from_stage == 0) {   // STRATA_SPLIT_REPLAY: the later stage's handoff comes from the file
+        std::vector<uint8_t> buf;
+        uint32_t tag = 0;
+        if (!sio.next(tag, buf) || tag != Ds41SplitIO::kHandoff) {
+            err = "split replay: expected a handoff record (record " + std::to_string(sio.n_handoff) + ")";
+            return false;
+        }
+        int c0 = 0, nn = 0;
+        if (!d1.import_split_handoff(buf.data(), buf.size(), c0, nn)) { err = d1.last_error(); return false; }
+        if (c0 != col0 || nn != n) {
+            err = "split replay: handoff " + std::to_string(sio.n_handoff) + " has cols " + std::to_string(c0) + "+" +
+                  std::to_string(nn) + ", the pass asked " + std::to_string(col0) + "+" + std::to_string(n);
+            return false;
+        }
+        ++sio.n_handoff;
+        if (to_stage + 1 == n_stages()) full_import = false;
+        return true;
+    }
     if (!d1.import_handoff_from(d0, dev0, dev1, col0, n, nullptr, handoff_host)) {
         err = "import_handoff_from: " + d1.last_error();
         return false;
@@ -249,6 +269,16 @@ bool Ds41Pipeline::sync_handoff_between(int from_stage, int to_stage, int col0, 
     if (d0.pass_size() > 0 && !d1.set_pass_layout(d0.pass_size(), d0.pass_pos0())) {
         err = "handoff pass layout: " + d1.last_error();
         return false;
+    }
+    if (sio.rec() && from_stage == 0) {   // STRATA_SPLIT_RECORD: what stage 1 just received, as bytes
+        std::vector<uint8_t> buf;
+        if (!d0.export_split_handoff(col0, n, stages[(size_t) to_stage].import_layers, stages[(size_t) to_stage].import_cand,
+                                     rows_only, buf)) {
+            err = "split record: export failed";
+            return false;
+        }
+        sio.put(Ds41SplitIO::kHandoff, buf.data(), buf.size());
+        ++sio.n_handoff;
     }
     return true;
 }
@@ -415,6 +445,13 @@ bool ds41_build_pipeline(const std::string & model, const std::string & layer_sp
         dc.shadow_layers = st.import_layers;
         dc.omit_output_head = head_cuda_device >= 0 && s == n_stages - 1;
         if (!dc.engram_dirs.empty() && !stage_has_engram(st.layer_lo, st.layer_hi)) dc.engram_dirs.clear();
+        if (s == 0 && Ds41SplitIO::get().rep()) {   // STRATA_SPLIT_REPLAY: stage 0 runs no layer - none of its weights
+            dc.layer_hi = dc.layer_lo;
+            dc.engram_dirs.clear();
+            Ds41SplitIO::get().skip_below = (int) st.layer_hi;
+            std::fprintf(stderr, "ds41: STRATA_SPLIT_REPLAY: stage 0 (layers 0-%lld) built empty, handoffs from the file\n",
+                         (long long) st.layer_hi - 1);
+        }
         st.dense = std::make_unique<Ds41Dense>();
         if (!st.dense->init(model, dc, err)) return false;
         Ds41MoeConfig mc = mc_template;

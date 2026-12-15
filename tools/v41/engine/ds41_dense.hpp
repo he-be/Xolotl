@@ -313,6 +313,13 @@ public:
     /// spare row; the raw window and compressor state still go whole.  false = every byte (the first pass of a request).
     bool import_layer_cache_from(const Ds41Dense & src, int64_t global_layer, int col0, int n, bool rows_only = false);
     bool import_cand_from(const Ds41Dense & src, int col0, int n);
+    /// STRATA_SPLIT_RECORD / REPLAY (ds41_split_io.hpp): what a stage-0 -> 1 handoff gives the later stage, as bytes -
+    /// this (stage 0) side's state columns, its pass layout, each shadow layer's ranges exactly as
+    /// import_layer_cache_from copies them, and cand's columns.  import_split_handoff writes them into this (stage 1)
+    /// instance's tensors of the same names and sets the pass layout.
+    bool export_split_handoff(int col0, int n, const std::vector<int64_t> & layers, bool cand, bool rows_only,
+                              std::vector<uint8_t> & out) const;
+    bool import_split_handoff(const uint8_t * p, size_t len, int & col0, int & n);
     /// begin() without the embedding init graph; state columns must already hold the handoff (import_handoff).
     bool begin_continued(const int * tids, int n, int pos0);
     /// Layer-major batch after import_handoff: same span_cap / batch fields as begin_batch, no init graph.

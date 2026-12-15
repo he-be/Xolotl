@@ -53,6 +53,7 @@
 #include "../../../src/qwen35/q36_grammar.hpp"
 #include "ds41_sampling.hpp"
 #include "ds41_pipeline.hpp"
+#include "ds41_split_io.hpp"
 #if defined(DS41_HAVE_DSPARK)
 #include "ds41_dspark.hpp"
 #include "ds41_dfly2.hpp"
@@ -191,7 +192,8 @@ std::vector<int> parse_csv(const std::string & s) {
 template <class F>
 static bool ds41_layer_walk(Ds41Dense & d, Ds41MoeTier & t, int n_layer, F layer, std::string & ferr) {
     if (!d.loop_on()) {
-        for (int l = 0; l < n_layer; ++l) if (!layer(l)) return false;
+        // STRATA_SPLIT_REPLAY: the earlier stage's layers are not run (their handoff comes from the file)
+        for (int l = Ds41SplitIO::get().skip_below; l < n_layer; ++l) if (!layer(l)) return false;
         return true;
     }
     const int lo = d.loop_core_lo(), hi = d.loop_core_hi(), T = d.loop_passes();
@@ -1130,6 +1132,7 @@ int main(int argc, char ** argv) {
     long sd_n = 0;
     struct SdAdd { double & acc; double t0; ~SdAdd() { acc += now_ms() - t0; } };
     auto step = [&](int tok, int pos) -> bool {   // one token through every layer; logits via dense.logits
+        Ds41SplitCall split_call(Ds41SplitIO::kStep, tok, pos, nullptr, 0);   // STRATA_SPLIT_RECORD
         double ta = dprof ? dp_now() : 0;
         if (dump_main) {
             dm_tok = tok;
@@ -1318,6 +1321,7 @@ int main(int argc, char ** argv) {
     std::vector<int> mids;
     std::vector<float> mw;
     auto pass_m = [&](const int * toks, int m, int pos) -> bool {
+        Ds41SplitCall split_call(Ds41SplitIO::kPassM, m, pos, toks, m);   // STRATA_SPLIT_RECORD
         mids.resize((size_t) m * top_k);
         mw.resize((size_t) m * top_k);
         double t0 = now_ms();
@@ -1370,6 +1374,7 @@ int main(int argc, char ** argv) {
     double pv_st[2][2] = {};          // a layer split (INSTRUMENT): [dense, tier][first part, later parts] of pv_ms
     long pv_n = 0, pv_tok = 0;
     auto pass_v = [&](const int * toks, int m, int pos) -> bool {
+        Ds41SplitCall split_call(Ds41SplitIO::kPassV, m, pos, toks, m);   // STRATA_SPLIT_RECORD
         // D3 (the batched per-class verify tier) is the default: correct (bias-off verify-vs-prefill gate, near-ties
         // only) and faster (verify 167.6 -> ~100 ms/pass).  STRATA_TIER_BATCH=0 = the per-token run_to_dev path.
         static const bool no_tier_batch = [] { const char* v = std::getenv("STRATA_TIER_BATCH"); return v && v[0] == '0'; }();
@@ -1764,6 +1769,7 @@ int main(int argc, char ** argv) {
     }
     if (!a.loop_adapter.empty() && dsp_path) std::fprintf(stderr, "loop: --loop-adapter with DSpark (looped verify passes)\n");
     auto open_cache = [&]() -> bool {
+        if (Ds41SplitIO::get().rec() && Ds41SplitIO::get().depth == 0) Ds41SplitIO::get().put(Ds41SplitIO::kOpen, nullptr, 0);
         const double toc = now_ms();
         for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).release_pass();
         if (std::getenv("STRATA_SEED_LOG")) std::fprintf(stderr, "seed: release_pass %.0f ms\n", now_ms() - toc);
@@ -2025,6 +2031,7 @@ int main(int argc, char ** argv) {
     };
     auto feed = [&](const int * ids, int n, int pos0, const std::function<void(int)> & progress,
                     std::vector<float> * all_logits) -> bool {
+        Ds41SplitCall split_call(Ds41SplitIO::kFeed, n, pos0, ids, n);   // STRATA_SPLIT_RECORD
         feed_stopped = -1;
         for (int c0 = 0; c0 < n; ) {
             if (stop_prefill()) return false;
@@ -2112,7 +2119,7 @@ int main(int argc, char ** argv) {
                 Ds41Dense * cur_dense = &pipe.dense(0);
                 Ds41MoeTier * cur_tier = &pipe.tier(0);
                 int cur_st = 0;
-                for (int l = 0; l < n_layer; ++l) {
+                for (int l = Ds41SplitIO::get().skip_below; l < n_layer; ++l) {   // (STRATA_SPLIT_REPLAY: from the split)
                     if (stop_prefill()) return false;
                     const int st = ds41_stage_for_layer(pipe, l);
                     if (pipe.enabled() && st != cur_st) {
@@ -2686,6 +2693,71 @@ int main(int argc, char ** argv) {
                          cyc, kdev);
         }
 #endif
+        // STRATA_SPLIT_REPLAY (ds41_split_io.hpp): re-issue a recorded split run's calls on the later stage alone, print
+        // each request's later-stage figures, exit.  No sampling, no DSpark drafting: the passes are the recorded ones.
+        if (Ds41SplitIO::get().rep()) {
+            Ds41SplitIO & io = Ds41SplitIO::get();
+            const int S = pipe.n_stages() - 1;
+            std::vector<uint8_t> rb;
+            uint32_t tag = 0;
+            int nreq = 0;
+            long calls[4] = {0, 0, 0, 0};
+            double feed_ms = 0, t_req0 = now_ms();
+            double pv_b[2] = {pv_st[0][1], pv_st[1][1]};
+            long pv_nb = pv_n, pv_tb = pv_tok;
+            double sd_b[2] = {sd_ms[0][1], sd_ms[1][1]};
+            long sd_nb = sd_n;
+            for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).reset_stats();
+            auto report = [&]() {
+                const Ds41MoeStats ps = pipe.tier(S).stats();
+                const double vn = (double) std::max(1L, pv_n - pv_nb), sn = (double) std::max(1L, sd_n - sd_nb);
+                std::fprintf(stderr, "replay: request %d: %ld feed (%.0f ms), %ld verify passes (%.2f tokens/pass), %ld steps, %ld m-passes; "
+                             "%.1f s\n", nreq, calls[0], feed_ms, pv_n - pv_nb, (double) (pv_tok - pv_tb) / vn, sd_n - sd_nb, calls[2],
+                             (now_ms() - t_req0) / 1000.0);
+                std::fprintf(stderr, "replay: later stage verify ms/pass: dense %.2f tier %.2f = %.2f; steps ms/step: layers %.2f tier %.2f\n",
+                             (pv_st[0][1] - pv_b[0]) / vn, (pv_st[1][1] - pv_b[1]) / vn, (pv_st[0][1] - pv_b[0] + pv_st[1][1] - pv_b[1]) / vn,
+                             (sd_ms[0][1] - sd_b[0]) / sn, (sd_ms[1][1] - sd_b[1]) / sn);
+                std::fprintf(stderr, "replay: later stage experts: %lld hit, %lld cpu, %lld pcie, %lld file; %lld in VRAM\n",
+                             (long long) ps.hits, (long long) ps.cpu, (long long) ps.pcie, (long long) ps.file_tier,
+                             (long long) pipe.tier(S).resident());
+                ++nreq;
+                calls[0] = calls[1] = calls[2] = calls[3] = 0;
+                feed_ms = 0;
+                t_req0 = now_ms();
+                pv_b[0] = pv_st[0][1]; pv_b[1] = pv_st[1][1]; pv_nb = pv_n; pv_tb = pv_tok;
+                sd_b[0] = sd_ms[0][1]; sd_b[1] = sd_ms[1][1]; sd_nb = sd_n;
+                for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).reset_stats();
+            };
+            bool ok = true;
+            while (ok && io.next(tag, rb)) {
+                const int32_t * v = (const int32_t *) rb.data();
+                switch (tag) {
+                    case Ds41SplitIO::kFeed: {
+                        const double tf = now_ms();
+                        ok = feed(v + 2, v[0], v[1], [](int) {}, nullptr);
+                        feed_ms += now_ms() - tf;
+                        ++calls[0];
+                        break;
+                    }
+                    case Ds41SplitIO::kStep: ok = step(v[0], v[1]); ++calls[1]; break;
+                    case Ds41SplitIO::kPassM: ok = pass_m(v + 2, v[0], v[1]); ++calls[2]; break;
+                    case Ds41SplitIO::kPassV: ok = pass_v(v + 2, v[0], v[1]); ++calls[3]; break;
+                    case Ds41SplitIO::kOpen: ok = open_cache(); break;
+                    case Ds41SplitIO::kRelease:
+                        for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache();
+                        break;
+                    case Ds41SplitIO::kReqEnd: report(); break;
+                    default:
+                        ferr = "a handoff record outside a call (record order)";
+                        ok = false;
+                }
+                if (!ok) std::fprintf(stderr, "replay: failed at handoff %ld: %s %s\n", io.n_handoff, ferr.c_str(), err.c_str());
+            }
+            std::fprintf(stderr, "replay: done, %d requests, %ld handoffs\n", nreq, io.n_handoff);
+            std::fflush(stderr);
+            std::fflush(stdout);
+            std::_Exit(ok ? 0 : 1);
+        }
         // per-request decode biases (GEN keys route_bias= / route_bias_file=, from the server's "strata_tune"): a request
         // that names neither gets the --route-bias / --route-bias-file the engine started with, so one server can answer
         // exact-routing requests (both 0) beside the fast default without a restart.  apply_bias() writes zeros over a
@@ -3939,7 +4011,7 @@ int main(int argc, char ** argv) {
                     }
                 }
                 if (!kept) {
-                    for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache();
+                    { if (Ds41SplitIO::get().rec()) Ds41SplitIO::get().put(Ds41SplitIO::kRelease, nullptr, 0); for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache(); }
                     cache_open = false;
 #if defined(DS41_HAVE_DSPARK)
                     // STRATA_SERVE_DSPARK_EVICT=N (s6, opt-in until measured; 0 = off): a batch of >= N new tokens also
@@ -4012,7 +4084,7 @@ int main(int argc, char ** argv) {
                         else back += r;
                     }
                     if (bad) {
-                        for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache();
+                        { if (Ds41SplitIO::get().rec()) Ds41SplitIO::get().put(Ds41SplitIO::kRelease, nullptr, 0); for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache(); }
                         cache_open = false;
                         std::fprintf(stderr, "serve: LEND: the regrow failed - the cache re-seeds\n");
                     } else {
@@ -4359,7 +4431,7 @@ int main(int argc, char ** argv) {
                 }
                 if (regrow_hard_fail) {
                     std::fprintf(stderr, "serve: keep-cache regrow hard-fail - re-seeding\n");
-                    for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache();
+                    { if (Ds41SplitIO::get().rec()) Ds41SplitIO::get().put(Ds41SplitIO::kRelease, nullptr, 0); for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache(); }
                     cache_open = false;
                 } else {
                     bias_now = true;
@@ -4934,6 +5006,7 @@ int main(int argc, char ** argv) {
                              sd_n - sdn0, (sd_ms[0][0] - sds0[0]) / sn, (sd_ms[1][0] - sds0[2]) / sn,
                              (sd_ms[0][1] - sds0[1]) / sn, (sd_ms[1][1] - sds0[3]) / sn);
             }
+            if (Ds41SplitIO::get().rec()) Ds41SplitIO::get().put(Ds41SplitIO::kReqEnd, nullptr, 0);   // STRATA_SPLIT_RECORD
             dense.embd_prof_report("decode");
             tier.lru_stat_report("decode");
             vram_ledger_log("decode end");
