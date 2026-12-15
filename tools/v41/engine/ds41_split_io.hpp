@@ -60,6 +60,11 @@ struct Ds41SplitIO {
         kRsel = 0x4c455352,     // 'RSEL' (network) i32 protect, pool: set_route_select
         kOpened = 0x444e504f,   // 'OPND' (network, worker -> master) the worker's open_cache is done
         kPbcap = 0x50434250,    // 'PBCP' (network) i32 the master's prompt batch width for the next FEED (its VRAM decides)
+        kPark = 0x4b524150,     // 'PARK' (network) i32 snap_len, i32 positions, ids[snap_len]: park the live conversation
+        kRestore = 0x52545352,  // 'RSTR' (network) ids[]: restore the parked conversation of exactly these tokens
+        kRestored = 0x44545352, // 'RSTD' (network, worker -> master) i32 1 = restored, 0 = not held
+        kSnap = 0x50414e53,     // 'SNAP' (network) i32 pos: every stage takes its snapshot (the prompt's end state)
+        kSnapRestore = 0x53524e53,   // 'SNRS' (network) every stage goes back to its snapshot
     };
     std::FILE * w = nullptr;
     std::FILE * r = nullptr;

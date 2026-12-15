@@ -5275,7 +5275,8 @@ bool Ds41Dense::capture_conversation(int64_t positions, std::vector<uint8_t> & o
     append_bytes(out, &lo, sizeof lo);
     append_bytes(out, &hi, sizeof hi);
     append_bytes(out, &positions, sizeof positions);
-    append_bytes(out, &im.snap_pos, sizeof im.snap_pos);
+    const int64_t snap64 = im.snap_pos;   // restore_conversation reads an int64 (snap_pos is an int: the bytes after it were 4 off)
+    append_bytes(out, &snap64, sizeof snap64);
     auto put_tensor = [&](ggml_tensor * t, size_t off, size_t n) {
         if (!t || n == 0) return;
         const size_t o = out.size();

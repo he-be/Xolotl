@@ -2404,11 +2404,31 @@ int main(int argc, char ** argv) {
         // buster's Ds41ConversationServe (it captures and restores every stage's state).  Same flags.
         Ds41ConversationServe conv_cache(pipe.n_stages() > 1 ? a.conv_mib : 0, a.conv_slots, a.conversation_cache_min_tokens,
                                          a.prompt_cache_every, a.prompt_cache_root);
-        // STRATA_SPLIT_NET_BACK: no conversation cache and no park yet - both move the stages' KV outside the calls the
-        // worker sees (a continued conversation still reuses its live KV on both machines: the same calls wrote it)
+        // STRATA_SPLIT_NET_BACK: the conversation cache parks / restores on both machines (PARK / RSTR below); the
+        // single-stage park is off (a continued conversation reuses its live KV on both machines: the same calls wrote it)
         const bool net_split = Ds41SplitIO::get().net_back;
-        const bool conv_on = !net_split && pipe.n_stages() > 1 && conv_cache.enabled() && a.prompt_cache > 0;
+        const bool conv_on = pipe.n_stages() > 1 && conv_cache.enabled() && a.prompt_cache > 0;
         const bool park_on = conv_on || net_split ? false : !(std::getenv("STRATA_SERVE_PARK") && std::getenv("STRATA_SERVE_PARK")[0] == '0');
+        // STRATA_SERVE_CONV_SWITCH (tokens, default 256): how much more a parked conversation must give than the live one
+        static const int64_t conv_switch_min = std::getenv("STRATA_SERVE_CONV_SWITCH") ? std::atoll(std::getenv("STRATA_SERVE_CONV_SWITCH")) : 256;
+        // the prompt-end snapshot and the restore to it on EVERY stage: a layer split's earlier stages hold their own
+        // window rings and compressor state (dense is the head stage alone; before 2026-12-16 only it went back, and a
+        // regenerate / re-rendered turn after a reply longer than the ring's spare rows read the reply's rows in the
+        // earlier stages' windows).  The network worker does the same on its stage (SNAP / SNRS).
+        auto snap_all = [&](int pos) -> bool {
+            if (!dense.snapshot(pos)) return false;
+            for (int st = 0; st < pipe.n_stages(); ++st)
+                if (&pipe.dense(st) != &dense) pipe.dense(st).snapshot(pos);
+            if (net_split) { const int32_t p32 = pos; Ds41SplitIO::get().put(Ds41SplitIO::kSnap, &p32, 4); }
+            return true;
+        };
+        auto restore_all = [&]() -> bool {
+            if (!dense.restore()) return false;
+            for (int st = 0; st < pipe.n_stages(); ++st)
+                if (&pipe.dense(st) != &dense && pipe.dense(st).snapshot_pos() >= 0) pipe.dense(st).restore();
+            if (net_split) Ds41SplitIO::get().put(Ds41SplitIO::kSnapRestore, nullptr, 0);
+            return true;
+        };
         // (batch slots: 256 - a slot's conversation that another request takes over goes to the pool, and agents' turns
         // under 2K tokens were simply lost then: 20.10 card, conversations of 1.5-1.9K read again after an eviction)
         const int park_min = std::getenv("STRATA_SERVE_PARK_MIN") ? std::atoi(std::getenv("STRATA_SERVE_PARK_MIN")) : NS > 0 ? 256 : 2048;
@@ -2833,6 +2853,29 @@ int main(int argc, char ** argv) {
                         break;
                     case Ds41SplitIO::kReqEnd: report(); io.hand_report("worker"); break;
                     case Ds41SplitIO::kFull: pipe.full_import = true; break;
+                    case Ds41SplitIO::kSnap:
+                        if (rb.size() >= 4) for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).snapshot(v[0]);
+                        break;
+                    case Ds41SplitIO::kSnapRestore:
+                        for (int st = 0; st < pipe.n_stages(); ++st)
+                            if (pipe.dense(st).snapshot_pos() >= 0) pipe.dense(st).restore();
+                        break;
+                    case Ds41SplitIO::kPark: {   // the master parks its conversation: this machine's part of it
+                        if (rb.size() < 8) { ferr = "short PARK"; ok = false; break; }
+                        const int n_ids = (int) (rb.size() / 4) - 2;
+                        std::vector<int> pids(v + 2, v + 2 + n_ids);
+                        std::string perr;
+                        conv_cache.park_live(pipe, pids, v[0], (int64_t) v[1], std::vector<float>(), perr);
+                        break;
+                    }
+                    case Ds41SplitIO::kRestore: {   // the master restores a parked conversation: the same one here, or say no
+                        std::vector<int32_t> rid(v, v + rb.size() / 4);
+                        std::string rerr;
+                        const int32_t r = conv_cache.restore_exact(pipe, rid, rerr) ? 1 : 0;
+                        io.put(Ds41SplitIO::kRestored, &r, 4);
+                        ok = io.net_flush();
+                        break;
+                    }
                     case Ds41SplitIO::kPbcap:   // the master's cut of the next prompt (its free VRAM chose it)
                         if (rb.size() < 4 || v[0] < 1 || v[0] > PB) { ferr = "prompt batch " + std::to_string(rb.size() >= 4 ? v[0] : -1) + " > this worker's " + std::to_string(PB); ok = false; }
                         else pb_cap = v[0];
@@ -3787,8 +3830,43 @@ int main(int argc, char ** argv) {
             // (20.10 card: snapshots taken at prompt + 2 left 5 of 8 conversations unreachable at N=8)
             const bool keep_snap = NS > 0 && snap_len > 0 && !hist.empty() && lcp + 1 >= hist.size() &&
                                    ids.size() <= hist.size() + 1 && (size_t) snap_len < ids.size();
+            // a layer split: a parked conversation that gives this prompt clearly more than the live one does (an agent's
+            // main conversation after a short side request) - park the live one if it is worth it, then restore below.
+            // Before 2026-12-16 the cache was only tried with no live conversation at all, so main -> side -> main
+            // re-read the whole main conversation.
+            if (conv_on && !hist.empty() && conv_cache.offer(ids) > (int64_t) lcp + conv_switch_min) {
+                int64_t rows = (int64_t) ids.size() + (max_new > 0 ? max_new : park_max) + 64;
+                if (rows < park_floor) rows = std::min(park_floor, park_max);
+                if (snap_len >= park_min && hist.size() >= (size_t) snap_len && rows <= park_max) {
+                    if (net_split) {
+                        std::vector<int32_t> pk;
+                        pk.reserve((size_t) snap_len + 2);
+                        pk.push_back(snap_len);
+                        pk.push_back((int32_t) rows);
+                        pk.insert(pk.end(), hist.begin(), hist.begin() + snap_len);
+                        Ds41SplitIO::get().put(Ds41SplitIO::kPark, pk.data(), pk.size() * 4);
+                    }
+                    conv_cache.park_live(pipe, hist, snap_len, rows, snap_logits, err);
+                }
+                std::fprintf(stderr, "serve: a parked conversation gives %lld tokens, the live one %zu: switching\n",
+                             (long long) conv_cache.offer(ids), lcp);
+                hist.clear();
+                live_id.clear();
+                snap_len = -1;
+                lcp = 0;
+            }
             if (conv_on && hist.empty()) {   // a layer split: the best parked conversation in buster's cache
-                const int restored = conv_cache.try_restore(pipe, ids, hist, snap_len, snap_logits, err);
+                const int restored = !net_split ? conv_cache.try_restore(pipe, ids, hist, snap_len, snap_logits, err)
+                    : conv_cache.try_restore_net(pipe, ids, hist, snap_len, snap_logits, err, [&](const std::vector<int32_t> & rid) {
+                          Ds41SplitIO & io = Ds41SplitIO::get();
+                          io.put(Ds41SplitIO::kRestore, rid.data(), rid.size() * 4);
+                          std::vector<uint8_t> b;
+                          uint32_t tg = 0;
+                          if (!io.next(tg, b) || tg != Ds41SplitIO::kRestored || b.size() < 4) return false;
+                          int32_t r = 0;
+                          std::memcpy(&r, b.data(), 4);
+                          return r != 0;
+                      });
                 if (restored > 0) lcp = (size_t) restored;
             }
             bool unparked = false;
@@ -3925,15 +4003,15 @@ int main(int argc, char ** argv) {
                 reused = (int) lcp - 1;
                 hist.resize((size_t) reused);
             }
-            else if (snap_len > 0 && lcp >= (size_t) snap_len && (size_t) snap_len == ids.size() && dense.restore()) {
+            else if (snap_len > 0 && lcp >= (size_t) snap_len && (size_t) snap_len == ids.size() && restore_all()) {
                 hist.resize((size_t) snap_len);   // the same prompt again (regenerate): its end state + saved logits
                 reused = snap_len;
                 last_logits = snap_logits;
                 regen = true;
-            } else if (snap_len > 0 && lcp >= (size_t) snap_len && (size_t) snap_len < ids.size() && dense.restore()) {
+            } else if (snap_len > 0 && lcp >= (size_t) snap_len && (size_t) snap_len < ids.size() && restore_all()) {
                 hist.resize((size_t) snap_len);
                 reused = snap_len;
-            } else if (rewind1 && !unparked && snap_len > 1 && lcp + 1 == (size_t) snap_len && lcp < ids.size() && dense.restore()) {
+            } else if (rewind1 && !unparked && snap_len > 1 && lcp + 1 == (size_t) snap_len && lcp < ids.size() && restore_all()) {
                 // STRATA_SERVE_REWIND1=1 (opt-in): the request matches the snapshot's prompt except its LAST token -
                 // DeepSeek's template, in thinking mode, re-renders the previous turn's "<think>" generation prompt as
                 // "</think>" once a new user message follows (drop_thinking), so every new user message re-read the whole
@@ -3970,8 +4048,17 @@ int main(int argc, char ** argv) {
                 // an unrelated request: park the conversation it would overwrite (see STRATA_SERVE_PARK)
                 int64_t rows = (int64_t) ids.size() + (max_new > 0 ? max_new : park_max) + 64;
                 if (rows < park_floor) rows = std::min(park_floor, park_max);   // the window for the NEXT side call
-                if (conv_on && snap_len >= park_min && hist.size() >= (size_t) snap_len && rows <= park_max)
+                if (conv_on && snap_len >= park_min && hist.size() >= (size_t) snap_len && rows <= park_max) {
+                    if (net_split) {   // the worker parks its part of the same state (it ran every call that wrote it)
+                        std::vector<int32_t> pk;
+                        pk.reserve((size_t) snap_len + 2);
+                        pk.push_back(snap_len);
+                        pk.push_back((int32_t) rows);
+                        pk.insert(pk.end(), hist.begin(), hist.begin() + snap_len);
+                        Ds41SplitIO::get().put(Ds41SplitIO::kPark, pk.data(), pk.size() * 4);
+                    }
                     conv_cache.park_live(pipe, hist, snap_len, rows, snap_logits, err);
+                }
                 else if (park_on && !dense.parked() && snap_len >= park_min && hist.size() >= (size_t) snap_len &&
                          rows <= park_max && dense.park(rows)) {
                     park_hist.assign(hist.begin(), hist.begin() + snap_len);
@@ -4760,7 +4847,7 @@ int main(int argc, char ** argv) {
             // embeddings); the pool compares identities, so an image prompt is snapshotted like any other
             if (keep_snap && !unparked) {
                 if (btrace) std::fprintf(stderr, "strata batch: the turn's snapshot stays at %d (this request re-feeds its own output)\n", snap_len);
-            } else if (total > reused && (!is_vision || pool_on) && dense.snapshot(total)) {
+            } else if (total > reused && (!is_vision || pool_on) && snap_all(total)) {
                 snap_len = total;
                 snap_logits = last_logits;
                 snap_seed.swap(cur_seed);   // this prompt's DSpark tail rows (0 rows when DSpark is off / no tail ran)
