@@ -40,6 +40,13 @@ struct Ds41Pipeline {
     std::unique_ptr<Ds41HeadStage> head;
     bool full_import = true;    ///< next handoff copies the shadow layers' caches whole (set at each request's start)
     bool always_full = false;   ///< batch slots / STRATA_SPLIT_FULLCOPY=1: never the rows-only copy
+    // split profile (kind 0 = prompt batch / other passes, 1 = DSpark verify passes): ms summed per stage, handoff ms
+    int prof_kind = 0;
+    double prof_mark = 0.0;
+    double prof_stage[2][8] = {};
+    double prof_handoff[2] = {};
+    long prof_passes[2] = {};
+    void mark_pass_start(int kind);
 
     ~Ds41Pipeline();
 

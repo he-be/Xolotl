@@ -1146,6 +1146,7 @@ int main(int argc, char ** argv) {
             std::fprintf(dec_rlog, "T %d\n", pos);
         }
         if (!hit_graph_tried) hit_graph_setup();   // STRATA_HIT_FAST=3
+        if (pipe.enabled()) pipe.mark_pass_start(0);
         if (!pipe.dense(0).begin(&tok, 1, pos)) { ferr = pipe.dense(0).last_error(); return false; }
         if (dprof) { const double t = dp_now(); dp[0] += t - ta; ta = t; }
         int32_t top16[16];
@@ -1310,6 +1311,7 @@ int main(int argc, char ** argv) {
         mids.resize((size_t) m * top_k);
         mw.resize((size_t) m * top_k);
         double t0 = now_ms();
+        if (pipe.enabled()) pipe.mark_pass_start(0);
         if (!pipe.dense(0).begin(toks, m, pos)) { ferr = pipe.dense(0).last_error(); return false; }
         auto run_pm = [&](int l) -> bool {
             Ds41Dense & d = ds41_dense_for(pipe, l);
@@ -1366,6 +1368,7 @@ int main(int argc, char ** argv) {
         mids.resize((size_t) m * top_k);
         mw.resize((size_t) m * top_k);
         vh.assign((size_t) m * 3 * n_embd, 0.0f);
+        if (pipe.enabled()) pipe.mark_pass_start(1);
         if (!pipe.dense(0).begin(toks, m, pos)) { ferr = pipe.dense(0).last_error(); return false; }
         // D3 prefetch (STRATA_D3_PF = slots per layer, default 1, 0 = off): before each layer's attention, predict
         // every pass token's routing (predict_multi), rank the union (score 16 - rank, summed over tokens) and DMA the
@@ -2044,6 +2047,7 @@ int main(int argc, char ** argv) {
                         }
                         return false;
                     }
+                    if (pipe.enabled()) pipe.mark_pass_start(0);
                     if (batch_dense.begin_batch(ids + c0, B, pos0 + c0)) {
                         if (c0 + B < n) batch_dense.engram_next(ids + c0 + B, std::min(B, n - c0 - B), pos0 + c0 + B);
                         break;
@@ -2196,6 +2200,7 @@ int main(int argc, char ** argv) {
                 // ---- the sequential chunk path (unchanged): one pass of up to NP tokens through every layer
                 const int m = std::min(NP, n - c0);
                 double t0 = now_ms();
+                if (pipe.enabled()) pipe.mark_pass_start(0);
                 if (!pipe.dense(0).begin(ids + c0, m, pos0 + c0)) { ferr = pipe.dense(0).last_error(); return false; }
                 if (c0 + m < n) pipe.dense(0).engram_next(ids + c0 + m, std::min(NP, n - c0 - m), pos0 + c0 + m);
                 Ds41Dense * cur_dense = &pipe.dense(0);
@@ -4542,6 +4547,8 @@ int main(int argc, char ** argv) {
             // decode wall (emit, lookup, rebalance_tick) is reported as "other"
             double sq_ms[3] = {0, 0, 0};
             const double pv0[4] = {pv_ms[0], pv_ms[1], pv_ms[2], pv_ms[3]};
+            const double sp0_s0 = pipe.prof_stage[1][0], sp0_h = pipe.prof_handoff[1];
+            const long sp0_n = pipe.prof_passes[1];
             if (sp_t >= 0) {
                 int P = total - 1, t = sp_t, prev = ids.back();
                 bool dirty = false;
@@ -4904,6 +4911,14 @@ int main(int argc, char ** argv) {
                              (pv_ms[1] - pv0[1]) / n, (pv_ms[2] - pv0[2]) / n, (pv_ms[3] - pv0[3]) / n, sq_ms[1] / n,
                              sq_ms[2] / n, (dec_ms - sq_ms[0] - sq_ms[1] - sq_ms[2]) / n,
                              st.fwait_ms / n, 100.0 * (st.fwait_ms / n) / std::max(1e-9, dec_ms / n));
+                if (pipe.enabled() && pipe.prof_passes[1] > sp0_n) {
+                    const double vn = (double) (pipe.prof_passes[1] - sp0_n);
+                    const double s0 = (pipe.prof_stage[1][0] - sp0_s0) / vn, ho = (pipe.prof_handoff[1] - sp0_h) / vn;
+                    const double vt = (pv_ms[0] - pv0[0] + pv_ms[1] - pv0[1]) / vn;   // the verify passes' dense + tier
+                    std::fprintf(stderr, "serve: split verify %.0f passes: stage 0 (layers 0-%lld) %.2f ms/pass, handoff %.2f, "
+                                 "stage 1+ (dense + tier rest) %.2f ms/pass\n", vn, (long long) pipe.layer_hi(0) - 1, s0, ho,
+                                 vt - s0 - ho);
+                }
             }
 #endif
             // STRATA_DS41_REMOTE_SHADOW: this request's helper share (its prompt and its decode), then a fresh window

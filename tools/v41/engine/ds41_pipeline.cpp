@@ -6,6 +6,7 @@
 #include "ggml-cpu.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -198,7 +199,27 @@ size_t Ds41Pipeline::handoff_bytes(int n) const {
     return stages[0].dense->handoff_bytes_per_column() * (size_t) n;
 }
 
+static double ds41_prof_now() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void Ds41Pipeline::mark_pass_start(int kind) {
+    prof_kind = kind < 0 || kind > 1 ? 0 : kind;
+    ++prof_passes[prof_kind];
+    prof_mark = ds41_prof_now();
+}
+
 bool Ds41Pipeline::sync_handoff_between(int from_stage, int to_stage, int col0, int n, std::string & err) {
+    if (from_stage >= 0 && from_stage < n_stages() && from_stage < 8) {
+        ggml_backend_synchronize(dense(from_stage).backend());
+        const double t = ds41_prof_now();
+        if (prof_mark > 0) prof_stage[prof_kind][from_stage] += t - prof_mark;
+        prof_mark = t;
+    }
+    struct HandoffTimer {
+        Ds41Pipeline & p;
+        ~HandoffTimer() { const double t = ds41_prof_now(); p.prof_handoff[p.prof_kind] += t - p.prof_mark; p.prof_mark = t; }
+    } handoff_timer{ *this };
     if (to_stage != from_stage + 1) { err = "handoff: stages must be adjacent"; return false; }
     if (from_stage < 0 || to_stage >= n_stages()) { err = "handoff: bad stage index"; return false; }
     Ds41Dense & d0 = dense(from_stage);
