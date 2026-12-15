@@ -419,6 +419,8 @@ bool ds41_build_pipeline(const std::string & model, const std::string & layer_sp
         if (!st.dense->init(model, dc, err)) return false;
         Ds41MoeConfig mc = mc_template;
         mc.cuda_device = st.cuda_device;
+        if (s > 0) mc.remote_device = -1;   // one remote card (--remote-device) serves the first stage only: a second stage would
+                                            // seed its own remote tier on the same card and run it out of memory
         if (stage_pcie.size() == (size_t) n_stages) mc.pcie_frac = stage_pcie[(size_t) s];
         // STRATA_STAGE_ARENA_GIB=a,b,..: each stage's RAM arena (--arena-gib is otherwise allocated once PER STAGE, so two
         // stages pinned twice the budget and the host ran out of memory)
