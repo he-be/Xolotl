@@ -975,6 +975,10 @@ int main(int argc, char ** argv) {
     bool bias_now = a.bias_prompt > 0 || !defer_vram;
     bool bias_set = false;   // a nonzero bias is in the dense half now (--serve turns it off again for the next prompt)
     auto apply_bias = [&]() {
+        if (Ds41SplitIO::get().net_back) {   // the worker builds the same switch over its own VRAM / arena / file sets
+            const float bv[4] = { bias_now ? 1.0f : 0.0f, a.route_bias, a.route_bias_file, a.route_bias_remote };
+            Ds41SplitIO::get().put(Ds41SplitIO::kBias, bv, sizeof(bv));
+        }
         const bool want = n_pruned > 0 || (bias_now && (a.route_bias != 0.0f || a.route_bias_file != 0.0f || a.route_bias_remote != 0.0f));
         if (!want && !bias_set) return;
         bias_set = want;
@@ -1311,6 +1315,8 @@ int main(int argc, char ** argv) {
                 }
                 return one_layer(l);
             }, ferr)) return false;
+        // STRATA_SPLIT_NET_FRONT: the walk stopped at the split; the master's later part waits for this handoff
+        if (Ds41SplitIO::get().net_front && !ds41_sync_stages(pipe, 0, 1, 0, 1, ferr)) return false;
         ++sd_n;
         if (dprof && ++dp_n % 64 == 0)
             std::fprintf(stderr, "decode step ms/token: begin %.2f predict %.2f attn_router %.2f tier %.2f finish %.2f spec %.2f (%ld steps)\n",
@@ -1357,7 +1363,7 @@ int main(int argc, char ** argv) {
         };
         // --loop-adapter: the looped walk, as step and the chunk path (a short serve turn's tokens get every core pass)
         int cur_st = 0;
-        return ds41_layer_walk(pipe.dense(0), pipe.tier(0), n_layer, [&](int l) -> bool {
+        if (!ds41_layer_walk(pipe.dense(0), pipe.tier(0), n_layer, [&](int l) -> bool {
             const int st = ds41_stage_for_layer(pipe, l);
             if (pipe.enabled() && st != cur_st) {
                 if (!ds41_sync_stages(pipe, cur_st, st, 0, m, ferr)) return false;
@@ -1365,7 +1371,8 @@ int main(int argc, char ** argv) {
                 cur_st = st;
             }
             return run_pm(l);
-        }, ferr);
+        }, ferr)) return false;
+        return !Ds41SplitIO::get().net_front || ds41_sync_stages(pipe, 0, 1, 0, m, ferr);   // STRATA_SPLIT_NET_FRONT: the master waits for it
     };
     // pass_m + DSpark's main_hidden: vh[t * 3D + j * D ..] = the HC-mean of the state leaving layer dm_layers[j] (=
     // entering the DSpark target layer 37 + j) for pass token t (the STRATA_DUMP_MAIN math, token-major read_state);
@@ -1696,6 +1703,7 @@ int main(int argc, char ** argv) {
                 }
                 return pv_layer(l);
             }, ferr)) return false;
+        if (Ds41SplitIO::get().net_front && !ds41_sync_stages(pipe, 0, 1, 0, m, ferr)) return false;   // STRATA_SPLIT_NET_FRONT
         vlog.resize((size_t) m * nv);
         if (!head_logits(0, m, vlog.data())) return false;
         lap(3);
@@ -1780,8 +1788,9 @@ int main(int argc, char ** argv) {
         dfly_path = nullptr;
     }
     if (!a.loop_adapter.empty() && dsp_path) std::fprintf(stderr, "loop: --loop-adapter with DSpark (looped verify passes)\n");
-    auto open_cache = [&]() -> bool {
-        if (Ds41SplitIO::get().rec() && Ds41SplitIO::get().depth == 0) Ds41SplitIO::get().put(Ds41SplitIO::kOpen, nullptr, 0);
+    auto open_cache_here = [&]() -> bool {
+        if (Ds41SplitIO::get().rec() && !Ds41SplitIO::get().net_back && Ds41SplitIO::get().depth == 0)
+            Ds41SplitIO::get().put(Ds41SplitIO::kOpen, nullptr, 0);
         const double toc = now_ms();
         for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).release_pass();
         if (std::getenv("STRATA_SEED_LOG")) std::fprintf(stderr, "seed: release_pass %.0f ms\n", now_ms() - toc);
@@ -1941,6 +1950,19 @@ int main(int argc, char ** argv) {
         proxy_res.clear();   // the real VRAM set from here on
         bias_now = true;     // decode: route bias + file penalty on
         apply_bias();
+        return true;
+    };
+    // STRATA_SPLIT_NET_BACK: the worker seeds its own cache at the same time (OPEN goes out first), and the decode starts
+    // when both are done - serial seeds cost ~0.6 s a request inside the decode (2026-12-16)
+    auto open_cache = [&]() -> bool {
+        Ds41SplitIO & io = Ds41SplitIO::get();
+        if (!io.net_back || io.depth != 0) return open_cache_here();
+        io.put(Ds41SplitIO::kOpen, nullptr, 0);
+        if (!io.net_flush()) { err = "split net: the worker is gone"; return false; }
+        if (!open_cache_here()) return false;
+        std::vector<uint8_t> b;
+        uint32_t tg = 0;
+        if (!io.next(tg, b) || tg != Ds41SplitIO::kOpened) { err = "split net: no OPND from the worker"; return false; }
         return true;
     };
     bool enc_reported = false;
@@ -2228,6 +2250,7 @@ int main(int argc, char ** argv) {
                         }
                     }
                 }
+                if (Ds41SplitIO::get().net_front && !ds41_sync_stages(pipe, 0, 1, 0, B, ferr)) return false;   // STRATA_SPLIT_NET_FRONT
                 fd_dense += now_ms() - t0;
                 const double tl = now_ms();
                 if (all_logits) {   // every row, one sub-batch at a time (a B-wide head would need a ~2 GiB buffer)
@@ -2296,6 +2319,7 @@ int main(int argc, char ** argv) {
                     if (!cur_dense->finish(l, crouted.data())) { ferr = cur_dense->last_error(); return false; }
                     return true;
                 }, ferr)) return false;
+                if (Ds41SplitIO::get().net_front && !ds41_sync_stages(pipe, 0, 1, 0, m, ferr)) return false;   // STRATA_SPLIT_NET_FRONT
                 fd_dense += now_ms() - t0;
                 const double tl = now_ms();
                 if (all_logits) {
@@ -2376,8 +2400,11 @@ int main(int argc, char ** argv) {
         // buster's Ds41ConversationServe (it captures and restores every stage's state).  Same flags.
         Ds41ConversationServe conv_cache(pipe.n_stages() > 1 ? a.conv_mib : 0, a.conv_slots, a.conversation_cache_min_tokens,
                                          a.prompt_cache_every, a.prompt_cache_root);
-        const bool conv_on = pipe.n_stages() > 1 && conv_cache.enabled() && a.prompt_cache > 0;
-        const bool park_on = conv_on ? false : !(std::getenv("STRATA_SERVE_PARK") && std::getenv("STRATA_SERVE_PARK")[0] == '0');
+        // STRATA_SPLIT_NET_BACK: no conversation cache and no park yet - both move the stages' KV outside the calls the
+        // worker sees (a continued conversation still reuses its live KV on both machines: the same calls wrote it)
+        const bool net_split = Ds41SplitIO::get().net_back;
+        const bool conv_on = !net_split && pipe.n_stages() > 1 && conv_cache.enabled() && a.prompt_cache > 0;
+        const bool park_on = conv_on || net_split ? false : !(std::getenv("STRATA_SERVE_PARK") && std::getenv("STRATA_SERVE_PARK")[0] == '0');
         // (batch slots: 256 - a slot's conversation that another request takes over goes to the pool, and agents' turns
         // under 2K tokens were simply lost then: 20.10 card, conversations of 1.5-1.9K read again after an eviction)
         const int park_min = std::getenv("STRATA_SERVE_PARK_MIN") ? std::atoi(std::getenv("STRATA_SERVE_PARK_MIN")) : NS > 0 ? 256 : 2048;
@@ -2709,7 +2736,7 @@ int main(int argc, char ** argv) {
 #endif
         // STRATA_SPLIT_REPLAY (ds41_split_io.hpp): re-issue a recorded split run's calls on the later stage alone, print
         // each request's later-stage figures, exit.  No sampling, no DSpark drafting: the passes are the recorded ones.
-        if (Ds41SplitIO::get().rep()) {
+        if (Ds41SplitIO::get().drives()) {
             Ds41SplitIO & io = Ds41SplitIO::get();
             const int S = io.front ? 0 : pipe.n_stages() - 1;   // the part replayed
             const int P = io.front ? 0 : 1;                       // its index in pv_st
@@ -2751,11 +2778,26 @@ int main(int argc, char ** argv) {
             // warm-up apart from the request itself)
             int loops = std::getenv("STRATA_SPLIT_REPLAY_LOOPS") ? std::max(1, std::atoi(std::getenv("STRATA_SPLIT_REPLAY_LOOPS"))) : 1;
             for (;;) {
-                if (ok && io.next(tag, rb)) {} else if (ok && --loops > 0 && std::fseek(io.r, 0, SEEK_SET) == 0) {
+                const double t_rd = Ds41SplitIO::now_ms();
+                if (ok && io.next(tag, rb)) {
+                    if (io.net_front && tag == Ds41SplitIO::kPassV) io.v_idle += Ds41SplitIO::now_ms() - t_rd;
+                    if (io.net_front && io.v_rx == 0) io.v_rx = Ds41SplitIO::now_ms();
+                    static int trace_n = std::getenv("STRATA_SPLIT_NET_TRACE") ? std::atoi(std::getenv("STRATA_SPLIT_NET_TRACE")) : 0;
+                    if (trace_n > 0) {   // (diagnostic) each record: tag, bytes, read wait, time since the last send
+                        --trace_n;
+                        const double tn = Ds41SplitIO::now_ms();
+                        std::fprintf(stderr, "net trace: %.4s %zu B, read %.2f ms, %.2f ms after the last send\n", (const char *) &tag,
+                                     rb.size(), tn - t_rd, io.last_sent > 0 ? tn - io.last_sent : -1.0);
+                    }
+                } else if (ok && io.r && --loops > 0 && std::fseek(io.r, 0, SEEK_SET) == 0) {
                     std::fprintf(stderr, "replay: the record again (%d more)\n", loops - 1);
                     continue;
                 } else break;
                 const int32_t * v = (const int32_t *) rb.data();
+                if (tag == Ds41SplitIO::kFeed || tag == Ds41SplitIO::kStep || tag == Ds41SplitIO::kPassM || tag == Ds41SplitIO::kPassV) {
+                    io.cur_call = tag;   // (the network worker's per-call timing)
+                    io.call_t0 = Ds41SplitIO::now_ms();
+                }
                 switch (tag) {
                     case Ds41SplitIO::kFeed: {
                         const double tf = now_ms();
@@ -2772,16 +2814,48 @@ int main(int argc, char ** argv) {
                         const double d0 = pv_st[0][P], t0 = pv_st[1][P];
                         ok = pass_v(v + 2, v[0], v[1]);
                         ++calls[3];
+                        if (io.net_front && io.v_sent_at > 0) { io.v_post += Ds41SplitIO::now_ms() - io.v_sent_at; io.v_sent_at = 0; }
                         if (pass_log)   // STRATA_SPLIT_REPLAY_PASSES=1: every verify pass's dense / tier
                             std::fprintf(stderr, "replay: pass r%d.%ld m %d pos %d dense %.2f tier %.2f\n", nreq, calls[3], v[0], v[1],
                                          pv_st[0][P] - d0, pv_st[1][P] - t0);
                         break;
                     }
-                    case Ds41SplitIO::kOpen: ok = open_cache(); break;
+                    case Ds41SplitIO::kOpen:
+                        ok = open_cache();
+                        if (ok && io.net_front) { io.put(Ds41SplitIO::kOpened, nullptr, 0); ok = io.net_flush(); }
+                        break;
                     case Ds41SplitIO::kRelease:
                         for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache();
                         break;
-                    case Ds41SplitIO::kReqEnd: report(); break;
+                    case Ds41SplitIO::kReqEnd: report(); io.hand_report("worker"); break;
+                    case Ds41SplitIO::kFull: pipe.full_import = true; break;
+                    case Ds41SplitIO::kBias: {   // the network master's apply_bias: the same switch on this machine's sets
+                        float bv[4] = { 0, 0, 0, 0 };
+                        std::memcpy(bv, rb.data(), std::min(rb.size(), sizeof(bv)));
+                        bias_now = bv[0] != 0.0f;
+                        a.route_bias = bv[1];
+                        a.route_bias_file = bv[2];
+                        a.route_bias_remote = bv[3];
+                        const double tb = Ds41SplitIO::now_ms();
+                        apply_bias();
+                        io.v_bias += Ds41SplitIO::now_ms() - tb;
+                        ++io.v_nbias;
+                        break;
+                    }
+                    case Ds41SplitIO::kRsel:
+                        if (rb.size() >= 8) for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).set_route_select(v[0], v[1]);
+                        break;
+                    case Ds41SplitIO::kHello: {   // the network master: same split, same model depth
+                        const int sp = pipe.split_layers.empty() ? -1 : pipe.split_layers[0];
+                        if (rb.size() < 16 || v[1] != sp || v[2] != n_layer || v[3] != (int32_t) ctx) {
+                            ferr = "the master's split " + std::to_string(rb.size() >= 16 ? v[1] : -1) + " / layers " +
+                                   std::to_string(rb.size() >= 16 ? v[2] : -1) + " / ctx " + std::to_string(rb.size() >= 16 ? v[3] : -1) +
+                                   " differ from this worker's " + std::to_string(sp) + " / " + std::to_string(n_layer) + " / " +
+                                   std::to_string((long long) ctx);
+                            ok = false;
+                        } else std::fprintf(stderr, "split net: master hello (split %d, %d layers, ctx %d)\n", v[1], v[2], v[3]);
+                        break;
+                    }
                     case Ds41SplitIO::kHandoff:   // the first part alone: a pass that did not reach the split's sync
                         if (io.front) { ++io.n_handoff; break; }
                         [[fallthrough]];
@@ -2795,6 +2869,15 @@ int main(int argc, char ** argv) {
             std::fflush(stderr);
             std::fflush(stdout);
             std::_Exit(ok ? 0 : 1);
+        }
+        // STRATA_SPLIT_NET_BACK: connect to the first part's worker now (it may still be loading) and check the split
+        if (Ds41SplitIO::get().net_back) {
+            Ds41SplitIO & io = Ds41SplitIO::get();
+            if (a.vision) { std::fprintf(stderr, "ds41_generate: STRATA_SPLIT_NET_BACK: --vision is not carried over the network yet\n"); return 1; }
+            const int32_t hv[2] = { n_layer, (int32_t) ctx };   // the caches' shapes must match: the handoff copies their bytes
+            io.put_call(Ds41SplitIO::kHello, 1, pipe.split_layers.empty() ? -1 : pipe.split_layers[0], hv, 2);
+            if (!io.net_flush()) { std::fprintf(stderr, "ds41_generate: STRATA_SPLIT_NET_BACK: no worker at %s\n", io.net_addr.c_str()); return 1; }
+            apply_bias();   // the worker starts from this process's switch
         }
         // per-request decode biases (GEN keys route_bias= / route_bias_file=, from the server's "strata_tune"): a request
         // that names neither gets the --route-bias / --route-bias-file the engine started with, so one server can answer
@@ -2965,6 +3048,10 @@ int main(int argc, char ** argv) {
                 a.route_bias_file = c.rbf;
                 bias_now = true;
                 apply_bias();
+            }
+            if ((c.prot != cur_rprot || c.pool != cur_rpool) && Ds41SplitIO::get().net_back) {
+                const int32_t rs[2] = { c.prot, c.pool };
+                Ds41SplitIO::get().put(Ds41SplitIO::kRsel, rs, sizeof(rs));
             }
             if ((c.prot != cur_rprot || c.pool != cur_rpool) && dense.set_route_select(c.prot, c.pool)) {
                 cur_rprot = c.prot;
@@ -3455,6 +3542,10 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "serve: decode route bias %.2f, remote %.2f, file penalty %.2f%s\n", req_rb, req_rbr, req_rbf,
                              (req_rb == 0.0f && req_rbf == 0.0f && req_rbr == 0.0f) ? " (exact routing)" : "");
             }
+            if ((req_rprot != cur_rprot || req_rpool != cur_rpool) && Ds41SplitIO::get().net_back) {
+                const int32_t rs[2] = { req_rprot, req_rpool };
+                Ds41SplitIO::get().put(Ds41SplitIO::kRsel, rs, sizeof(rs));
+            }
             if ((req_rprot != cur_rprot || req_rpool != cur_rpool) && dense.set_route_select(req_rprot, req_rpool)) {
                 cur_rprot = req_rprot;
                 cur_rpool = req_rpool;
@@ -3565,6 +3656,7 @@ int main(int argc, char ** argv) {
                 dense.clear_vision();
             }
             pipe.full_import = true;   // a request's first handoff copies the shadow layers whole (restores, new conversation)
+            if (Ds41SplitIO::get().rec()) Ds41SplitIO::get().put(Ds41SplitIO::kFull, nullptr, 0);   // (the worker exports it)
             if (NS > 0) pipe.always_full = true;
             // batch slots: the request works in its slot (an admission's, or the idle one that offers the most): the dense
             // half is bound to it, and hist / live_id / snap_len / .. below are its conversation until this iteration ends
@@ -5045,6 +5137,7 @@ int main(int argc, char ** argv) {
                              (sd_ms[0][1] - sds0[1]) / sn, (sd_ms[1][1] - sds0[3]) / sn);
             }
             if (Ds41SplitIO::get().rec()) Ds41SplitIO::get().put(Ds41SplitIO::kReqEnd, nullptr, 0);   // STRATA_SPLIT_RECORD
+            if (Ds41SplitIO::get().net_back) Ds41SplitIO::get().hand_report("master");
             dense.embd_prof_report("decode");
             tier.lru_stat_report("decode");
             vram_ledger_log("decode end");

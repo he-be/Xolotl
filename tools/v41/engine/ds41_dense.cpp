@@ -2979,7 +2979,8 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
         im.layer_lo = std::max<int64_t>(0, cfg.layer_lo);
         im.layer_hi = cfg.layer_hi < 0 ? im.nl : std::min<int64_t>(cfg.layer_hi, im.nl);
         // an empty range only for STRATA_SPLIT_REPLAY's first stage (built with no layer: its handoffs come from a file)
-        const bool replay_empty = im.layer_lo == im.layer_hi && std::getenv("STRATA_SPLIT_REPLAY") && *std::getenv("STRATA_SPLIT_REPLAY");
+        auto env_set = [](const char * k) { const char * e = std::getenv(k); return e && *e; };
+        const bool replay_empty = im.layer_lo == im.layer_hi && (env_set("STRATA_SPLIT_REPLAY") || env_set("STRATA_SPLIT_NET_BACK") || env_set("STRATA_SPLIT_NET_FRONT"));
         if (im.layer_lo >= im.layer_hi && !replay_empty) { err = "invalid layer range"; return false; }
     }
     const Ds41Geometry & G = im.g;
@@ -5064,6 +5065,11 @@ bool Ds41Dense::import_split_handoff(const uint8_t * p, size_t len, int & col0, 
         if (at + bytes > len) { im.err = "split replay: short segment"; return false; }
         ggml_tensor * t = split_seg_tensor(im, which, l);
         if (t && off + bytes <= ggml_nbytes(t)) ggml_backend_tensor_set(t, p + at, off, bytes);
+        else {   // a cache of another shape (--ctx differs between the machines): its rows would silently go stale
+            im.err = "split handoff: segment " + std::to_string(which) + " of layer " + std::to_string(l) + " (" +
+                     std::to_string(off + bytes) + " bytes) does not fit here" + (t ? " (" + std::to_string(ggml_nbytes(t)) + ")" : " (no tensor)");
+            return false;
+        }
         at += bytes;
     }
     ggml_backend_synchronize(im.backend);

@@ -235,11 +235,49 @@ bool Ds41Pipeline::sync_handoff_between(int from_stage, int to_stage, int col0, 
     cudaSetDevice(dev1);
 #endif
     Ds41SplitIO & sio = Ds41SplitIO::get();
-    if (sio.rep() && from_stage == 0) {   // STRATA_SPLIT_REPLAY: the later stage's handoff comes from the file
+    static const bool env_full = std::getenv("STRATA_SPLIT_FULLCOPY") && std::getenv("STRATA_SPLIT_FULLCOPY")[0] == '1';
+    if (sio.net_front && from_stage == 0) {   // STRATA_SPLIT_NET_FRONT: the later stage is the master's - send it the bytes
+        const bool rows_only = !full_import && !always_full && !env_full;
+        if (to_stage + 1 == n_stages()) full_import = false;
+        std::vector<uint8_t> buf;
+        const double te = ds41_prof_now();
+        if (!d0.export_split_handoff(col0, n, stages[(size_t) to_stage].import_layers, stages[(size_t) to_stage].import_cand,
+                                     rows_only, buf)) {
+            err = "split net: export failed";
+            return false;
+        }
+        const double ts = ds41_prof_now();
+        sio.put(Ds41SplitIO::kHandoff, buf.data(), buf.size());
+        const double tz = ds41_prof_now();
+        sio.last_sent = tz;
+        const double rx = sio.v_rx;
+        sio.v_rx = 0;   // every send restarts the worker's "first record received" mark
+        sio.t_export += ts - te;
+        sio.t_send += tz - ts;
+        ++sio.n_hand;
+        if (sio.cur_call == Ds41SplitIO::kPassV) {
+            sio.v_total += Ds41SplitIO::now_ms() - sio.call_t0;
+            sio.v_export += ts - te;
+            sio.v_send += tz - ts;
+            sio.v_bytes += (double) buf.size();
+            ++sio.v_n;
+            sio.v_sent_at = Ds41SplitIO::now_ms();
+            if (rx > 0) sio.v_rx2sent += sio.v_sent_at - rx;   // first record after the last send -> this send
+        }
+        if (sio.net_dead) { err = "split net: the master is gone"; return false; }
+        ++sio.n_handoff;
+        return true;
+    }
+    if (sio.rep() && from_stage == 0) {   // STRATA_SPLIT_REPLAY / NET_BACK: the later stage's handoff comes from the file / socket
         std::vector<uint8_t> buf;
         uint32_t tag = 0;
-        if (!sio.next(tag, buf) || tag != Ds41SplitIO::kHandoff) {
-            err = "split replay: expected a handoff record (record " + std::to_string(sio.n_handoff) + ")";
+        const double tw = Ds41SplitIO::now_ms();
+        const bool got = sio.next(tag, buf);
+        if (sio.net_back && sio.cur_call == Ds41SplitIO::kPassV) { sio.v_wait += Ds41SplitIO::now_ms() - tw; sio.v_bytes += (double) buf.size(); }
+        if (!got || tag != Ds41SplitIO::kHandoff) {
+            err = sio.net_back ? "split net: no handoff from the worker (handoff " + std::to_string(sio.n_handoff) + ", tag " +
+                                     std::to_string(tag) + (sio.net_dead ? ", connection lost)" : ")")
+                               : "split replay: expected a handoff record (record " + std::to_string(sio.n_handoff) + ")";
             return false;
         }
         if (sio.front) {   // the first part alone: the later stage runs nothing, its handoff is only consumed
@@ -247,7 +285,11 @@ bool Ds41Pipeline::sync_handoff_between(int from_stage, int to_stage, int col0, 
             return true;
         }
         int c0 = 0, nn = 0;
+        const double ti = ds41_prof_now();
         if (!d1.import_split_handoff(buf.data(), buf.size(), c0, nn)) { err = d1.last_error(); return false; }
+        sio.t_import += ds41_prof_now() - ti;
+        ++sio.n_hand;
+        if (sio.net_back && sio.cur_call == Ds41SplitIO::kPassV) { sio.v_import += ds41_prof_now() - ti; ++sio.v_n; }
         if (c0 != col0 || nn != n) {
             err = "split replay: handoff " + std::to_string(sio.n_handoff) + " has cols " + std::to_string(c0) + "+" +
                   std::to_string(nn) + ", the pass asked " + std::to_string(col0) + "+" + std::to_string(n);
@@ -261,7 +303,6 @@ bool Ds41Pipeline::sync_handoff_between(int from_stage, int to_stage, int col0, 
         err = "import_handoff_from: " + d1.last_error();
         return false;
     }
-    static const bool env_full = std::getenv("STRATA_SPLIT_FULLCOPY") && std::getenv("STRATA_SPLIT_FULLCOPY")[0] == '1';
     const bool rows_only = !full_import && !always_full && !env_full;
     if (to_stage + 1 == n_stages()) full_import = false;   // every stage got this pass whole
     for (int64_t gl : stages[(size_t) to_stage].import_layers) {
@@ -460,8 +501,10 @@ bool ds41_build_pipeline(const std::string & model, const std::string & layer_sp
             dc.layer_lo = dc.layer_hi = TG.n_layers;
             dc.shadow_layers.clear();
             dc.engram_dirs.clear();
-            st.import_layers.clear();
-            st.import_cand = false;
+            if (!Ds41SplitIO::get().net_front) {   // the worker keeps them: its handoffs export what the master's stage imports
+                st.import_layers.clear();
+                st.import_cand = false;
+            }
             Ds41SplitIO::get().stop_at = (int) st.layer_lo;
             std::fprintf(stderr, "ds41: STRATA_SPLIT_REPLAY_PART=front: stage %d (layers %lld-%lld) built empty, the walks stop at %lld\n",
                          s, (long long) st.layer_lo, (long long) st.layer_hi - 1, (long long) st.layer_lo);
