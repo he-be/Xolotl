@@ -69,7 +69,8 @@
     "STRATA_REMOTE_HEAD": "1",
     "STRATA_RB_PROTECT": "2",
     "STRATA_RB_POOL": "12",
-    "STRATA_O_FP8": "1"
+    "STRATA_O_FP8": "1",
+    "STRATA_SERVE_REGROW_FREE_GIB": "2.0"
   },
   "allowed_hosts": "*",
   "sampling": {
