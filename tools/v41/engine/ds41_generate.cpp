@@ -193,7 +193,7 @@ template <class F>
 static bool ds41_layer_walk(Ds41Dense & d, Ds41MoeTier & t, int n_layer, F layer, std::string & ferr) {
     if (!d.loop_on()) {
         // STRATA_SPLIT_REPLAY: the earlier stage's layers are not run (their handoff comes from the file)
-        for (int l = Ds41SplitIO::get().skip_below; l < n_layer; ++l) if (!layer(l)) return false;
+        for (int l = Ds41SplitIO::get().skip_below; l < std::min(n_layer, Ds41SplitIO::get().stop_at); ++l) if (!layer(l)) return false;
         return true;
     }
     const int lo = d.loop_core_lo(), hi = d.loop_core_hi(), T = d.loop_passes();
@@ -2128,7 +2128,7 @@ int main(int argc, char ** argv) {
                 Ds41Dense * cur_dense = &pipe.dense(0);
                 Ds41MoeTier * cur_tier = &pipe.tier(0);
                 int cur_st = 0;
-                for (int l = Ds41SplitIO::get().skip_below; l < n_layer; ++l) {   // (STRATA_SPLIT_REPLAY: from the split)
+                for (int l = Ds41SplitIO::get().skip_below; l < std::min(n_layer, Ds41SplitIO::get().stop_at); ++l) {   // (STRATA_SPLIT_REPLAY: from / to the split)
                     if (stop_prefill()) return false;
                     const int st = ds41_stage_for_layer(pipe, l);
                     if (pipe.enabled() && st != cur_st) {
@@ -2708,13 +2708,14 @@ int main(int argc, char ** argv) {
         // each request's later-stage figures, exit.  No sampling, no DSpark drafting: the passes are the recorded ones.
         if (Ds41SplitIO::get().rep()) {
             Ds41SplitIO & io = Ds41SplitIO::get();
-            const int S = pipe.n_stages() - 1;
+            const int S = io.front ? 0 : pipe.n_stages() - 1;   // the part replayed
+            const int P = io.front ? 0 : 1;                       // its index in pv_st
             std::vector<uint8_t> rb;
             uint32_t tag = 0;
             int nreq = 0;
             long calls[4] = {0, 0, 0, 0};
             double feed_ms = 0, t_req0 = now_ms();
-            double pv_b[2] = {pv_st[0][1], pv_st[1][1]};
+            double pv_b[2] = {pv_st[0][P], pv_st[1][P]};
             long pv_nb = pv_n, pv_tb = pv_tok;
             double sd_b[2] = {sd_ms[0][1], sd_ms[1][1]};
             long sd_nb = sd_n;
@@ -2725,17 +2726,19 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "replay: request %d: %ld feed (%.0f ms), %ld verify passes (%.2f tokens/pass), %ld steps, %ld m-passes; "
                              "%.1f s\n", nreq, calls[0], feed_ms, pv_n - pv_nb, (double) (pv_tok - pv_tb) / vn, sd_n - sd_nb, calls[2],
                              (now_ms() - t_req0) / 1000.0);
-                std::fprintf(stderr, "replay: later stage verify ms/pass: dense %.2f tier %.2f = %.2f; steps ms/step: layers %.2f tier %.2f\n",
-                             (pv_st[0][1] - pv_b[0]) / vn, (pv_st[1][1] - pv_b[1]) / vn, (pv_st[0][1] - pv_b[0] + pv_st[1][1] - pv_b[1]) / vn,
+                std::fprintf(stderr, "replay: %s stage verify ms/pass: dense %.2f tier %.2f = %.2f; steps ms/step: layers %.2f tier %.2f\n",
+                             io.front ? "first" : "later",
+                             (pv_st[0][P] - pv_b[0]) / vn, (pv_st[1][P] - pv_b[1]) / vn, (pv_st[0][P] - pv_b[0] + pv_st[1][P] - pv_b[1]) / vn,
                              (sd_ms[0][1] - sd_b[0]) / sn, (sd_ms[1][1] - sd_b[1]) / sn);
-                std::fprintf(stderr, "replay: later stage experts: %lld hit, %lld cpu, %lld pcie, %lld file; %lld in VRAM\n",
-                             (long long) ps.hits, (long long) ps.cpu, (long long) ps.pcie, (long long) ps.file_tier,
+                std::fprintf(stderr, "replay: %s stage experts: %lld hit, %lld cpu, %lld pcie, %lld file, %lld remote; %lld in VRAM\n",
+                             io.front ? "first" : "later",
+                             (long long) ps.hits, (long long) ps.cpu, (long long) ps.pcie, (long long) ps.file_tier, (long long) ps.remote,
                              (long long) pipe.tier(S).resident());
                 ++nreq;
                 calls[0] = calls[1] = calls[2] = calls[3] = 0;
                 feed_ms = 0;
                 t_req0 = now_ms();
-                pv_b[0] = pv_st[0][1]; pv_b[1] = pv_st[1][1]; pv_nb = pv_n; pv_tb = pv_tok;
+                pv_b[0] = pv_st[0][P]; pv_b[1] = pv_st[1][P]; pv_nb = pv_n; pv_tb = pv_tok;
                 sd_b[0] = sd_ms[0][1]; sd_b[1] = sd_ms[1][1]; sd_nb = sd_n;
                 for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).reset_stats();
             };
@@ -2760,6 +2763,9 @@ int main(int argc, char ** argv) {
                         for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache();
                         break;
                     case Ds41SplitIO::kReqEnd: report(); break;
+                    case Ds41SplitIO::kHandoff:   // the first part alone: a pass that did not reach the split's sync
+                        if (io.front) { ++io.n_handoff; break; }
+                        [[fallthrough]];
                     default:
                         ferr = "a handoff record outside a call (record order)";
                         ok = false;

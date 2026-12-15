@@ -238,6 +238,10 @@ bool Ds41Pipeline::sync_handoff_between(int from_stage, int to_stage, int col0, 
             err = "split replay: expected a handoff record (record " + std::to_string(sio.n_handoff) + ")";
             return false;
         }
+        if (sio.front) {   // the first part alone: the later stage runs nothing, its handoff is only consumed
+            ++sio.n_handoff;
+            return true;
+        }
         int c0 = 0, nn = 0;
         if (!d1.import_split_handoff(buf.data(), buf.size(), c0, nn)) { err = d1.last_error(); return false; }
         if (c0 != col0 || nn != n) {
@@ -445,7 +449,19 @@ bool ds41_build_pipeline(const std::string & model, const std::string & layer_sp
         dc.shadow_layers = st.import_layers;
         dc.omit_output_head = head_cuda_device >= 0 && s == n_stages - 1;
         if (!dc.engram_dirs.empty() && !stage_has_engram(st.layer_lo, st.layer_hi)) dc.engram_dirs.clear();
-        if (s == 0 && Ds41SplitIO::get().rep()) {   // STRATA_SPLIT_REPLAY: stage 0 runs no layer - none of its weights
+        if (s > 0 && s == n_stages - 1 && Ds41SplitIO::get().rep() && Ds41SplitIO::get().front) {
+            // STRATA_SPLIT_REPLAY_PART=front: the later stage runs no layer (an empty range at the end keeps the output
+            // head, which the passes' logits use); the walks stop at its first layer and its handoffs are skipped
+            dc.layer_lo = dc.layer_hi = TG.n_layers;
+            dc.shadow_layers.clear();
+            dc.engram_dirs.clear();
+            st.import_layers.clear();
+            st.import_cand = false;
+            Ds41SplitIO::get().stop_at = (int) st.layer_lo;
+            std::fprintf(stderr, "ds41: STRATA_SPLIT_REPLAY_PART=front: stage %d (layers %lld-%lld) built empty, the walks stop at %lld\n",
+                         s, (long long) st.layer_lo, (long long) st.layer_hi - 1, (long long) st.layer_lo);
+        }
+        if (s == 0 && Ds41SplitIO::get().rep() && !Ds41SplitIO::get().front) {   // STRATA_SPLIT_REPLAY: stage 0 runs no layer - none of its weights
             dc.layer_hi = dc.layer_lo;
             dc.engram_dirs.clear();
             Ds41SplitIO::get().skip_below = (int) st.layer_hi;

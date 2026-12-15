@@ -33,6 +33,8 @@ struct Ds41SplitIO {
     std::FILE * r = nullptr;
     int depth = 0;          // the dense-pass call nesting: only depth 0 calls are recorded
     int skip_below = 0;     // replay: the walks start at this layer (the split)
+    int stop_at = 1 << 30;  // replay of the FIRST part: the walks stop at this layer (the split)
+    bool front = false;     // STRATA_SPLIT_REPLAY_PART=front: replay the first part alone (the later stage is built empty)
     long n_rec = 0, n_handoff = 0;
 
     static Ds41SplitIO & get() {
@@ -40,6 +42,7 @@ struct Ds41SplitIO {
             Ds41SplitIO s;
             if (const char * p = std::getenv("STRATA_SPLIT_RECORD"); p && *p) s.w = std::fopen(p, "wb");
             if (const char * p = std::getenv("STRATA_SPLIT_REPLAY"); p && *p) s.r = std::fopen(p, "rb");
+            if (const char * p = std::getenv("STRATA_SPLIT_REPLAY_PART"); s.r && p && std::strcmp(p, "front") == 0) s.front = true;
             return s;
         }();
         return io;
