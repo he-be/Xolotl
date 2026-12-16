@@ -4008,7 +4008,21 @@ int main(int argc, char ** argv) {
             // main conversation after a short side request) - park the live one if it is worth it, then restore below.
             // Before 2026-12-16 the cache was only tried with no live conversation at all, so main -> side -> main
             // re-read the whole main conversation.
-            if (conv_on && !hist.empty() && conv_cache.offer(ids) > (int64_t) lcp + conv_switch_min) {
+            // what the live state can actually resume this prompt at (the reuse rules below) - not the bare common prefix:
+            // a prompt that leaves the live one below its snapshot (the same long head, another last user turn) gets
+            // nothing from it, and comparing the record against lcp kept the record unused (2026-12-16: "reuse
+            // lcp=29031 ... -> reused=0" with a 29,031-token prefix record parked)
+            auto live_gives = [&]() -> size_t {
+                if (hist.empty()) return 0;
+                if (lcp == hist.size() && lcp < ids.size()) return lcp;
+                if (cont_last) return lcp - 1;
+                if (snap_len > 0 && lcp >= (size_t) snap_len && (size_t) snap_len <= ids.size()) return (size_t) snap_len;
+                if (rewind1 && snap_len > 1 && lcp + 1 == (size_t) snap_len && lcp < ids.size()) return lcp;
+                if (rewind_gap > 0 && lcp > 0 && lcp < hist.size() && lcp < ids.size() && hist.size() - lcp <= (size_t) rewind_gap)
+                    return lcp & ~(size_t) 1;
+                return 0;
+            };
+            if (conv_on && !hist.empty() && conv_cache.offer(ids) > (int64_t) live_gives() + conv_switch_min) {
                 int64_t rows = (int64_t) ids.size() + (max_new > 0 ? max_new : park_max) + 64;
                 if (rows < park_floor) rows = std::min(park_floor, park_max);
                 if (snap_len >= park_min && hist.size() >= (size_t) snap_len && rows <= park_max && !has_image_ids(live_id)) {
@@ -4041,7 +4055,13 @@ int main(int argc, char ** argv) {
                           std::memcpy(&r, b.data(), 4);
                           return r != 0;
                       });
-                if (restored > 0) lcp = (size_t) restored;
+                if (restored > 0) {
+                    lcp = (size_t) restored;
+                    live_dirty = false;   // the record's state, not the last decode's (its rejected drafts are not in it)
+#if defined(DS41_HAVE_DSPARK)
+                    dsp_next = -1;        // DSpark's window holds the last request's states
+#endif
+                }
             }
             bool unparked = false;
             int reuse_override = -1;   // a partial unpark: resume at the longest common prefix (see below)
@@ -4156,8 +4176,10 @@ int main(int argc, char ** argv) {
             }
             int reused = 0;
             bool regen = false;   // the snapshot's own prompt again: nothing new to feed
+            bool state_at_reused = false;   // the live rings ARE position `reused`'s (a prefix boundary there can be parked as is)
             if (reuse_override >= 0) { reused = reuse_override; regen = pool_regen; }   // a partial unpark / a pool record
             else if (!unparked && !hist.empty() && lcp == hist.size() && lcp < ids.size()) {
+                state_at_reused = !(live_dirty && (lcp & 1));
                 // STRATA_SERVE_TURN_SAVE (default on): the turn boundary this request moves past goes to the pool as
                 // it would on a switch.  The live snapshot is the only state a resume below the last boundary could
                 // come from (the window ring and the ratio-2 state rewind at most kConvPartialMax), so a client that
@@ -4185,6 +4207,7 @@ int main(int argc, char ** argv) {
             } else if (snap_len > 0 && lcp >= (size_t) snap_len && (size_t) snap_len < ids.size() && restore_all()) {
                 hist.resize((size_t) snap_len);
                 reused = snap_len;
+                state_at_reused = true;
             } else if (rewind1 && !unparked && snap_len > 1 && lcp + 1 == (size_t) snap_len && lcp < ids.size() && restore_all()) {
                 // STRATA_SERVE_REWIND1=1 (opt-in): the request matches the snapshot's prompt except its LAST token -
                 // DeepSeek's template, in thinking mode, re-renders the previous turn's "<think>" generation prompt as
@@ -4793,34 +4816,91 @@ int main(int argc, char ** argv) {
                 } else v = { 128803, 128828 };
                 return v;
             }();
+            // STRATA_SERVE_PREFIX_SAVE=2 (2026-12-16): the boundary is the LAST user turn, and it works on a layer split
+            // too (the conversation cache of every stage, both machines on the network split).  A client that sends the
+            // same long head (system + many example turns) and only another last user turn each time - a game's referee,
+            // a classifier, few-shot prompts - re-read the whole head every time: the conversation was saved at its
+            // prompt's end only, and a resume can start at a saved state or at most a few tokens before it (the window
+            // ring and the ratio-2 compressor state are not position-indexed).  2026-12-16 split: 29,107 tokens, lcp
+            // 29,031, "-> reused=0", 48-57 s each.  Now the read stops at the last user turn p, saves [0, p) and reads on.
+            // A request that resumes at exactly p (it restored that record - the split's cache hands a record out on
+            // restore) saves it again before its read: no second read there.  The split read costs the prompt's rest
+            // its own expert sweep, so it is only done when the head is >= STRATA_SERVE_PREFIX_GAP new tokens (default
+            // 4096; a chat turn that continues the live conversation reads its reply + new turn in one go as before).
+            // 1 = the rb27 rule: the first user turn, the pool only.
+            static const int prefix_gap = std::getenv("STRATA_SERVE_PREFIX_GAP") ? std::atoi(std::getenv("STRATA_SERVE_PREFIX_GAP")) : 4096;
+            static const bool prefix_first = prefix_save;   // "1"
+            static const bool prefix_last = std::getenv("STRATA_SERVE_PREFIX_SAVE") &&
+                                            (std::getenv("STRATA_SERVE_PREFIX_SAVE")[0] == '2' ||
+                                             std::strcmp(std::getenv("STRATA_SERVE_PREFIX_SAVE"), "last") == 0);
+            const bool prefix_conv = prefix_last && conv_on && !pool_on;
             int pfx = 0;
-            if (prefix_save && pool_on && NS <= 0 && !is_vision && !mix_read && !by_step && bcap == 0 && tail_keep == 0 &&
+            bool pfx_here = false;   // the boundary is `reused` itself (a split's restored record): save, then read as usual
+            if (prefix_first && pool_on && NS <= 0 && !is_vision && !mix_read && !by_step && bcap == 0 && tail_keep == 0 &&
                 dh == delta && total > reused + 1 && PB > 1) {
                 for (int i = 1; i < total; ++i)
                     if (std::find(prefix_toks.begin(), prefix_toks.end(), ids[(size_t) i]) != prefix_toks.end()) {
                         if (i > reused && i >= prefix_min && i - reused >= 2 && total - i >= 2) pfx = i;
                         break;
                     }
+            } else if (prefix_last && (pool_on || prefix_conv) && NS <= 0 && !is_vision && !mix_read &&
+                       tail_keep == 0 && total > reused + 1 && !has_image_ids(rid)) {
+                int i = total - 1;
+                while (i > 0 && std::find(prefix_toks.begin(), prefix_toks.end(), ids[(size_t) i]) == prefix_toks.end()) --i;
+                if (i >= prefix_min && total - i >= 2) {
+                    if (i > reused && i - reused >= std::max(2, prefix_gap) && !by_step && dh == delta && PB > 1) pfx = i;
+                    else if (i == reused && prefix_conv && state_at_reused) pfx_here = true;
+                }
             }
-            bool ok;
-            if (pfx > 0) {
-                std::fprintf(stderr, "serve: prefix save: the read stops at %d of %d (the first user turn) for a pool boundary\n",
-                             pfx, total);
-                ok = feed(ids.data() + reused, pfx - reused, reused, pp, nullptr);
-                if (ok) {
-                    const double ts0 = now_ms();
+            // a boundary at p: every stage's snapshot there, and that state into the store (the pool, or the split's
+            // conversation cache on this machine and - PARK - on the worker)
+            auto save_prefix = [&](int p) {
+                const double ts0 = now_ms();
+                if (pool_on) {
                     std::string perr;
                     int64_t id = 0;
-                    if (dense.snapshot(pfx))
-                        id = pool.save(dense, ids.data(), rid.data(), std::min<size_t>(rid.size(), (size_t) pfx), pfx, nullptr, 0, perr);
+                    if (dense.snapshot(p))
+                        id = pool.save(dense, ids.data(), rid.data(), std::min<size_t>(rid.size(), (size_t) p), p, nullptr, 0, perr);
                     else perr = "snapshot failed";
                     note_pool_identity(id, reused == 0 || live_prefix_identity == request_prefix_identity
                                                ? request_prefix_identity : std::string());
                     std::string ferr3;   // the rest of the read writes the spare compressor row the save copies
                     if (!pool.fence(&ferr3)) std::fprintf(stderr, "strata serve: conversation cache: fence: %s\n", ferr3.c_str());
                     std::fprintf(stderr, "strata serve: conversation cache: %s %d tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu (prefix%s%s)\n",
-                                 id ? "parked" : "skipped", pfx, now_ms() - ts0, pool.size(), pool.bytes(), pool.evictions(),
+                                 id ? "parked" : "skipped", p, now_ms() - ts0, pool.size(), pool.bytes(), pool.evictions(),
                                  id ? "" : ": ", id ? "" : perr.c_str());
+                    return;
+                }
+                if (!snap_all(p)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: prefix %d not saved (snapshot failed)\n", p);
+                    return;
+                }
+                std::vector<int> pids(ids.begin(), ids.begin() + p);
+                if (net_split) {   // the worker parks its part of the same state (it ran every call that wrote it)
+                    std::vector<int32_t> pk;
+                    pk.reserve((size_t) p + 2);
+                    pk.push_back(p);
+                    pk.push_back(p);
+                    pk.insert(pk.end(), pids.begin(), pids.end());
+                    Ds41SplitIO::get().put(Ds41SplitIO::kPark, pk.data(), pk.size() * 4);
+                }
+                std::string perr;
+                conv_cache.park_live(pipe, pids, p, p, std::vector<float>(), perr);
+                std::fprintf(stderr, "serve: prefix save: %d tokens (the last user turn) in %.1f ms%s\n", p, now_ms() - ts0,
+                             pfx_here ? " (the boundary this request resumed at)" : "");
+            };
+            bool ok;
+            if (pfx_here) save_prefix(reused);
+            if (pfx > 0) {
+                std::fprintf(stderr, "serve: prefix save: the read stops at %d of %d (the %s user turn) for a boundary\n",
+                             pfx, total, prefix_first ? "first" : "last");
+                const int bcap_keep = bcap_n;
+                bcap_n = 0;   // DSpark's seed rows come off the LAST batch of the prompt, i.e. the second read
+                ok = feed(ids.data() + reused, pfx - reused, reused, pp, nullptr);
+                bcap_n = bcap_keep;
+                bcap_got = 0;
+                if (ok) {
+                    save_prefix(pfx);
                     dense.reset_span_width();
                     ok = feed(ids.data() + pfx, total - pfx, pfx, [&](int d) { pp(pfx - reused + d); }, nullptr);
                 }

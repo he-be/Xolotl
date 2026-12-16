@@ -4,6 +4,14 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## December 2026
 
+- **16 Dec** - DeepSeek-V4.1: `STRATA_SERVE_PREFIX_SAVE=2` (opt-in) saves a boundary at the LAST user turn, on the pool
+  (one stage) and on a layer split's conversation cache (both machines of the network split).  A client that sends the
+  same long head with only another last user turn each time re-read the whole head: 1214 IQ3_XXS, network split, 29.1K
+  tokens, 51-57 s a request -> 4.4-7.1 s from the second (29,025 reused); one box (llm-server alone) 10.7-12.9 s.  The
+  first read of a new head pays one more batch (warm: 47.4-48.3 -> 49.2 s).  `STRATA_SERVE_PREFIX_GAP` (default 4096):
+  the shortest new head that gets a boundary.  Also a layer split now switches to a parked conversation when it gives
+  more than the live state can resume at (it compared against the bare common prefix).
+
 - **15 Dec** - DeepSeek-V4.1-Flash-1214 support: same config / tensors / format as 1017; the engine now does 1214's FP8
   rounding of the attention output before `wo_a` (main attention + DSpark block) when the GGUF carries
   `deepseek41.attention.output_fp8` (written by `v41_gguf_meta` from the checkpoint's reference code) or with `--o-fp8` /
