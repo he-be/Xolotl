@@ -2068,8 +2068,10 @@ int main(int argc, char ** argv) {
         }
         return false;
     };
-    auto feed = [&](const int * ids, int n, int pos0, const std::function<void(int)> & progress,
-                    std::vector<float> * all_logits) -> bool {
+    int64_t net_rx_end = -1;   // the network master: the last position + 1 whose handoff this feed has read
+    auto feed_body = [&](const int * ids, int n, int pos0, const std::function<void(int)> & progress,
+                         std::vector<float> * all_logits) -> bool {
+        net_rx_end = pos0;
         if (Ds41SplitIO::get().net_back && Ds41SplitIO::get().depth == 0) {   // the worker must cut the prompt the same way
             static const bool prelude_on = std::getenv("STRATA_SPLIT_PRELUDE") && std::getenv("STRATA_SPLIT_PRELUDE")[0] == '1';
             split_prelude = 0;
@@ -2114,6 +2116,7 @@ int main(int argc, char ** argv) {
                 }
                 ++prelude_blobs;
                 c0 += gn;
+                net_rx_end = (int64_t) pos0 + c0;
                 progress(c0);
                 if (c0 == split_prelude)
                     std::fprintf(stderr, "split prelude: %d of %d new tokens from the worker in %.2f s (%d batches)\n",
@@ -2207,6 +2210,7 @@ int main(int argc, char ** argv) {
                     const int st = ds41_stage_for_layer(pipe, l);
                     if (pipe.enabled() && st != cur_st) {
                         if (!ds41_sync_stages(pipe, cur_st, st, 0, B, ferr)) return false;
+                        net_rx_end = (int64_t) pos0 + c0 + B;
                         if (!ds41_begin_stage_continued(pipe, st, ids + c0, B, pos0 + c0, true, ferr)) return false;
                         cur_dense = &pipe.dense(st);
                         cur_tier = &pipe.tier(st);
@@ -2344,6 +2348,7 @@ int main(int argc, char ** argv) {
                     const int st = ds41_stage_for_layer(pipe, l);
                     if (pipe.enabled() && st != cur_st) {
                         if (!ds41_sync_stages(pipe, cur_st, st, 0, m, ferr)) return false;
+                        net_rx_end = (int64_t) pos0 + c0 + m;
                         if (!ds41_begin_stage_continued(pipe, st, ids + c0, m, pos0 + c0, false, ferr)) return false;
                         cur_dense = &pipe.dense(st);
                         cur_tier = &pipe.tier(st);
@@ -2405,6 +2410,22 @@ int main(int argc, char ** argv) {
         // the VRAM cache re-opened 3 GiB short: 269 experts instead of ~480 on the 5080, 2026-12-15 replay)
         for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_chunk();
         return true;
+    };
+    // the network master: a feed that stops early (a cancelled prompt, an error) left the worker reading the whole
+    // FEED - its remaining handoffs are read and dropped here, up to the prompt's last position, or the next call's
+    // handoff would be one of them (2026-12-16: a cancel during a prelude, then every request "split replay:
+    // import_handoff")
+    auto feed = [&](const int * ids, int n, int pos0, const std::function<void(int)> & progress,
+                    std::vector<float> * all_logits) -> bool {
+        const bool ok = feed_body(ids, n, pos0, progress, all_logits);
+        if (!ok && Ds41SplitIO::get().net_back && Ds41SplitIO::get().depth == 0 && net_rx_end < (int64_t) pos0 + n) {
+            std::string derr;
+            const int dropped = pipe.drain_handoffs((int64_t) pos0 + n, derr);
+            std::fprintf(stderr, "split net: the feed stopped (%s): %d of the worker's handoffs dropped%s%s\n", ferr.c_str(),
+                         dropped, derr.empty() ? "" : " - ", derr.c_str());
+            split_prelude = 0;
+        }
+        return ok;
     };
 
     // ---- serve
@@ -2522,6 +2543,14 @@ int main(int argc, char ** argv) {
         // reuse like text.  STRATA_SERVE_PARK_MIN is the smallest conversation worth a record.  KV with --kv-fp4 is
         // ~890 bytes a position (+ ~6 MB of rings a record): 8 GiB holds ~9M positions, i.e. ~150 agents at 60K.
         const bool pool_on = park_on && a.conv_mib > 0 && pipe.n_stages() == 1;   // (the pool holds one stage's state)
+        // image prompts continue on the position identities (token, picture key) without the pool too: the network
+        // split has no pool (one stage only), and an agent reading pictures re-read its whole conversation every turn
+        // (2026-12-16: 34-51K tokens, 60-80 s a turn).  The park / ConvCache keep tokens only: an image conversation is
+        // never parked there.
+        const bool id_reuse = pool_on || net_split;
+        auto has_image_ids = [](const std::vector<uint64_t> & li) {
+            return std::any_of(li.begin(), li.end(), [](uint64_t v) { return v != 0; });
+        };
         Ds41ConvStore pool;
         if (pool_on) {
             std::string perr;
@@ -3670,7 +3699,7 @@ int main(int argc, char ** argv) {
             for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).clear_vision();
             dense.clear_vision();
             if (net_split) Ds41SplitIO::get().put(Ds41SplitIO::kVisClear, nullptr, 0);
-            if (previous_vision && !pool_on) {   // the single park: token-only reuse, an image prompt is never continued
+            if (previous_vision && !id_reuse) {   // the single park: token-only reuse, an image prompt is never continued
                 hist.clear();
                 live_id.clear();
                 snap_len = -1;
@@ -3812,7 +3841,7 @@ int main(int argc, char ** argv) {
                     std::printf("ERR %s\n", verr.c_str()); std::fflush(stdout); continue;
                 }
                 if (vis_rows.empty()) { std::printf("ERR GENI prompt has no image tokens\n"); std::fflush(stdout); continue; }
-                if (pool_on) {
+                if (id_reuse) {
                     // every image span is the same run of image_token: the positions' identities tell the pictures
                     // apart - the server's key for picture k (img_keys=, its normalized bytes' hash) or, without
                     // keys, a hash of its rows - so reuse compares (token, identity) and an image prompt reuses too
@@ -3982,7 +4011,7 @@ int main(int argc, char ** argv) {
             if (conv_on && !hist.empty() && conv_cache.offer(ids) > (int64_t) lcp + conv_switch_min) {
                 int64_t rows = (int64_t) ids.size() + (max_new > 0 ? max_new : park_max) + 64;
                 if (rows < park_floor) rows = std::min(park_floor, park_max);
-                if (snap_len >= park_min && hist.size() >= (size_t) snap_len && rows <= park_max) {
+                if (snap_len >= park_min && hist.size() >= (size_t) snap_len && rows <= park_max && !has_image_ids(live_id)) {
                     if (net_split) {
                         std::vector<int32_t> pk;
                         pk.reserve((size_t) snap_len + 2);
@@ -4193,7 +4222,7 @@ int main(int argc, char ** argv) {
                 // an unrelated request: park the conversation it would overwrite (see STRATA_SERVE_PARK)
                 int64_t rows = (int64_t) ids.size() + (max_new > 0 ? max_new : park_max) + 64;
                 if (rows < park_floor) rows = std::min(park_floor, park_max);   // the window for the NEXT side call
-                if (conv_on && snap_len >= park_min && hist.size() >= (size_t) snap_len && rows <= park_max) {
+                if (conv_on && snap_len >= park_min && hist.size() >= (size_t) snap_len && rows <= park_max && !has_image_ids(live_id)) {
                     if (net_split) {   // the worker parks its part of the same state (it ran every call that wrote it)
                         std::vector<int32_t> pk;
                         pk.reserve((size_t) snap_len + 2);
@@ -4205,7 +4234,7 @@ int main(int argc, char ** argv) {
                     conv_cache.park_live(pipe, hist, snap_len, rows, snap_logits, err);
                 }
                 else if (park_on && !dense.parked() && snap_len >= park_min && hist.size() >= (size_t) snap_len &&
-                         rows <= park_max && dense.park(rows)) {
+                         rows <= park_max && !has_image_ids(live_id) && dense.park(rows)) {
                     park_hist.assign(hist.begin(), hist.begin() + snap_len);
                     park_logits = snap_logits;
                     park_rows = rows;
@@ -5008,7 +5037,7 @@ int main(int argc, char ** argv) {
             // embeddings); the pool compares identities, so an image prompt is snapshotted like any other
             if (keep_snap && !unparked) {
                 if (btrace) std::fprintf(stderr, "strata batch: the turn's snapshot stays at %d (this request re-feeds its own output)\n", snap_len);
-            } else if (total > reused && (!is_vision || pool_on) && snap_all(total)) {
+            } else if (total > reused && (!is_vision || id_reuse) && snap_all(total)) {
                 snap_len = total;
                 snap_logits = last_logits;
                 snap_seed.swap(cur_seed);   // this prompt's DSpark tail rows (0 rows when DSpark is off / no tail ran)

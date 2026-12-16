@@ -61,6 +61,9 @@ struct Ds41Pipeline {
     /// columns col0 .. + n ('SPH2', no state columns); the master imports the next such blob and returns its first
     /// position and width in pos / got_n.  Phase-A columns run nothing on the master, so they need nothing else.
     bool sync_prelude_rows(int col0, int n, int & pos, int & got_n, std::string & err);
+    /// The network master after a feed that stopped early: read and drop the worker's handoffs of that FEED until one
+    /// reaches end_pos (the prompt's end).  Returns how many were dropped (err set when the stream failed).
+    int drain_handoffs(int64_t end_pos, std::string & err);
     int n_stages() const { return (int) stages.size(); }
 
     Ds41Dense & dense(int s) { return *stages[(size_t) s].dense; }

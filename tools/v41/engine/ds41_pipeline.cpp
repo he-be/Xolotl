@@ -376,6 +376,27 @@ bool Ds41Pipeline::sync_prelude_rows(int col0, int n, int & pos, int & got_n, st
     return true;
 }
 
+int Ds41Pipeline::drain_handoffs(int64_t end_pos, std::string & err) {
+    Ds41SplitIO & sio = Ds41SplitIO::get();
+    if (!sio.net_back) return 0;
+    int n_drop = 0;
+    for (;;) {
+        std::vector<uint8_t> buf;
+        uint32_t tag = 0;
+        if (!sio.next(tag, buf)) { err = "the worker's stream ended"; break; }
+        if (tag != Ds41SplitIO::kHandoff || buf.size() < 24) { err = "an unexpected record while draining"; break; }
+        int32_t col0 = 0, n = 0, pos0 = 0;
+        std::memcpy(&col0, buf.data() + 4, 4);
+        std::memcpy(&n, buf.data() + 8, 4);
+        std::memcpy(&pos0, buf.data() + 16, 4);
+        ++n_drop;
+        ++sio.n_handoff;
+        if ((int64_t) pos0 + col0 + n >= end_pos) break;
+    }
+    full_import = true;   // the next request's first handoff copies the shadow layers whole again
+    return n_drop;
+}
+
 bool Ds41Pipeline::sync_head_state(int col0, int n, std::string & err) {
     if (!head_offload()) return true;
     Ds41Dense & tail = dense(n_stages() - 1);
