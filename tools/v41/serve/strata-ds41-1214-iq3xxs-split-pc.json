@@ -79,7 +79,8 @@
     "STRATA_SERVE_PASS_BIAS": "0",
     "STRATA_SERVE_DSPARK_EVICT": "700",
     "STRATA_DENSE_REQUANT": "q6_K",
-    "STRATA_SPLIT_NET_BACK": "10.0.0.3:5151"
+    "STRATA_SPLIT_NET_BACK": "10.0.0.3:5151",
+    "STRATA_SPLIT_PRELUDE": "1"
   },
   "lib_dirs": [
     "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.3\\bin\\x64"

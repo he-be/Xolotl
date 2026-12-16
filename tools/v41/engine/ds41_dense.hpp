@@ -317,8 +317,10 @@ public:
     /// this (stage 0) side's state columns, its pass layout, each shadow layer's ranges exactly as
     /// import_layer_cache_from copies them, and cand's columns.  import_split_handoff writes them into this (stage 1)
     /// instance's tensors of the same names and sets the pass layout.
+    /// no_cols (the network split's prompt prelude, 'SPH2'): only the shadow layers' compressed rows and compressor
+    /// state - no state columns, sel / selm / cand or pass layout (the later stage runs nothing for those columns)
     bool export_split_handoff(int col0, int n, const std::vector<int64_t> & layers, bool cand, bool rows_only,
-                              std::vector<uint8_t> & out) const;
+                              std::vector<uint8_t> & out, bool no_cols = false) const;
     bool import_split_handoff(const uint8_t * p, size_t len, int & col0, int & n);
     /// begin() without the embedding init graph; state columns must already hold the handoff (import_handoff).
     bool begin_continued(const int * tids, int n, int pos0);

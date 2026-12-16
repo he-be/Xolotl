@@ -4988,21 +4988,23 @@ static ggml_tensor * split_seg_tensor(const Ds41Dense::Impl & im, int which, int
 }
 
 bool Ds41Dense::export_split_handoff(int col0, int n, const std::vector<int64_t> & layers, bool cand, bool rows_only,
-                                     std::vector<uint8_t> & out) const {
+                                     std::vector<uint8_t> & out, bool no_cols) const {
     const Impl & im = *p_;
     if (col0 < 0 || n < 1 || col0 + n > im.NC) return false;
     ggml_backend_synchronize(im.backend);
     out.clear();
     auto put32 = [&](int32_t v) { const uint8_t * b = (const uint8_t *) &v; out.insert(out.end(), b, b + 4); };
     auto put64 = [&](uint64_t v) { const uint8_t * b = (const uint8_t *) &v; out.insert(out.end(), b, b + 8); };
-    put32(0x31485053);   // 'SPH1'
+    put32(no_cols ? 0x32485053 : 0x31485053);   // 'SPH2' (rows only) / 'SPH1'
     put32(col0); put32(n); put32((int32_t) im.n); put32((int32_t) im.pos0);
     const size_t nseg_at = out.size();
     put32(0);
-    const size_t sb = handoff_bytes_per_column() * (size_t) n;
-    const size_t st_at = out.size();
-    out.resize(st_at + sb);
-    if (!export_handoff(col0, n, (float *) (out.data() + st_at))) return false;
+    if (!no_cols) {
+        const size_t sb = handoff_bytes_per_column() * (size_t) n;
+        const size_t st_at = out.size();
+        out.resize(st_at + sb);
+        if (!export_handoff(col0, n, (float *) (out.data() + st_at))) return false;
+    }
     int32_t nseg = 0;
     auto seg = [&](int which, int64_t l, const ggml_tensor * t, size_t off, size_t len) {
         if (!t || len == 0 || off + len > ggml_nbytes(t)) return;
@@ -5016,7 +5018,7 @@ bool Ds41Dense::export_split_handoff(int col0, int n, const std::vector<int64_t>
     for (int64_t gl : layers) {
         if (gl < 0 || gl >= im.nl) continue;
         const auto & L = im.ly[(size_t) gl];
-        if (L.sel) {   // the columns import_layer_cache_from copies (copy_tensor_cols)
+        if (L.sel && !no_cols) {   // the columns import_layer_cache_from copies (copy_tensor_cols)
             const size_t cb = (size_t) im.ITOP * 4;
             seg(0, gl, L.sel, (size_t) col0 * cb, (size_t) n * cb);
             if (L.selm) seg(1, gl, L.selm, (size_t) col0 * cb, (size_t) n * cb);
@@ -5050,7 +5052,7 @@ bool Ds41Dense::export_split_handoff(int col0, int n, const std::vector<int64_t>
         whole(5, gl);
         whole(6, gl);
     }
-    if (cand && im.cand) {
+    if (cand && im.cand && !no_cols) {
         const size_t cb = (size_t) im.CB * 4;
         seg(7, -1, im.cand, (size_t) col0 * cb, (size_t) n * cb);
     }
@@ -5063,13 +5065,17 @@ bool Ds41Dense::import_split_handoff(const uint8_t * p, size_t len, int & col0, 
     auto get32 = [&](size_t & at) { int32_t v; std::memcpy(&v, p + at, 4); at += 4; return v; };
     auto get64 = [&](size_t & at) { uint64_t v; std::memcpy(&v, p + at, 8); at += 8; return v; };
     size_t at = 0;
-    if (len < 24 || get32(at) != 0x31485053) { im.err = "split replay: bad handoff blob"; return false; }
+    const int32_t magic = len >= 24 ? get32(at) : 0;
+    if (magic != 0x31485053 && magic != 0x32485053) { im.err = "split replay: bad handoff blob"; return false; }
+    const bool no_cols = magic == 0x32485053;   // 'SPH2': the prompt prelude's rows only
     col0 = get32(at); n = get32(at);
     const int pass_n = get32(at), pos0 = get32(at), nseg = get32(at);
-    const size_t sb = handoff_bytes_per_column() * (size_t) n;
-    if (at + sb > len) { im.err = "split replay: short state"; return false; }
-    if (!import_handoff(col0, n, (const float *) (p + at))) { im.err = "split replay: import_handoff"; return false; }
-    at += sb;
+    if (!no_cols) {
+        const size_t sb = handoff_bytes_per_column() * (size_t) n;
+        if (at + sb > len) { im.err = "split replay: short state"; return false; }
+        if (!import_handoff(col0, n, (const float *) (p + at))) { im.err = "split replay: import_handoff"; return false; }
+        at += sb;
+    }
     for (int s = 0; s < nseg; ++s) {
         if (at + 24 > len) { im.err = "split replay: short segment header"; return false; }
         const int which = get32(at), l = get32(at);
@@ -5085,6 +5091,7 @@ bool Ds41Dense::import_split_handoff(const uint8_t * p, size_t len, int & col0, 
         at += bytes;
     }
     ggml_backend_synchronize(im.backend);
+    if (no_cols) { col0 = pos0 + col0; return true; }   // (the prelude: col0 comes back as the first POSITION)
     if (pass_n > 0) return set_pass_layout(pass_n, pos0);
     return true;
 }

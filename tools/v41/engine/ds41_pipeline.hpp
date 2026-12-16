@@ -57,6 +57,10 @@ struct Ds41Pipeline {
     /// Handoff state from stage `from` to `from + 1` (adjacent only).
     bool sync_handoff_between(int from_stage, int to_stage, int col0, int n, std::string & err);
     bool sync_handoff(int col0, int n, std::string & err) { return sync_handoff_between(0, 1, col0, n, err); }
+    /// The network split's prompt prelude (STRATA_SPLIT_NET_*): the worker sends the shadow layers' rows of its batch's
+    /// columns col0 .. + n ('SPH2', no state columns); the master imports the next such blob and returns its first
+    /// position and width in pos / got_n.  Phase-A columns run nothing on the master, so they need nothing else.
+    bool sync_prelude_rows(int col0, int n, int & pos, int & got_n, std::string & err);
     int n_stages() const { return (int) stages.size(); }
 
     Ds41Dense & dense(int s) { return *stages[(size_t) s].dense; }

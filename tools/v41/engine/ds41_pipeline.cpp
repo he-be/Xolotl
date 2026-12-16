@@ -332,6 +332,50 @@ bool Ds41Pipeline::sync_handoff_between(int from_stage, int to_stage, int col0, 
     return true;
 }
 
+bool Ds41Pipeline::sync_prelude_rows(int col0, int n, int & pos, int & got_n, std::string & err) {
+    Ds41SplitIO & sio = Ds41SplitIO::get();
+    if (n_stages() != 2) { err = "split prelude: needs 2 stages"; return false; }
+    static const bool env_full = std::getenv("STRATA_SPLIT_FULLCOPY") && std::getenv("STRATA_SPLIT_FULLCOPY")[0] == '1';
+    pos = -1; got_n = 0;
+    if (sio.net_front) {
+        const bool rows_only = !full_import && !always_full && !env_full;
+        full_import = false;
+        std::vector<uint8_t> buf;
+        const double te = ds41_prof_now();
+        if (!dense(0).export_split_handoff(col0, n, stages[1].import_layers, false, rows_only, buf, true)) {
+            err = "split prelude: export failed";
+            return false;
+        }
+        const double ts = ds41_prof_now();
+        sio.put(Ds41SplitIO::kHandoff, buf.data(), buf.size());
+        const double tz = ds41_prof_now();
+        sio.last_sent = tz;
+        sio.t_export += ts - te;
+        sio.t_send += tz - ts;
+        ++sio.n_hand;
+        ++sio.n_handoff;
+        if (sio.net_dead) { err = "split net: the master is gone"; return false; }
+        pos = col0; got_n = n;
+        return true;
+    }
+    if (!sio.net_back) { err = "split prelude: not a network split"; return false; }
+    std::vector<uint8_t> buf;
+    uint32_t tag = 0;
+    if (!sio.next(tag, buf) || tag != Ds41SplitIO::kHandoff) {
+        err = "split net: no prelude handoff from the worker" + std::string(sio.net_dead ? " (connection lost)" : "");
+        return false;
+    }
+    const double ti = ds41_prof_now();
+    int p0 = 0, nn = 0;
+    if (!dense(1).import_split_handoff(buf.data(), buf.size(), p0, nn)) { err = dense(1).last_error(); return false; }
+    sio.t_import += ds41_prof_now() - ti;
+    ++sio.n_hand;
+    ++sio.n_handoff;
+    full_import = false;
+    pos = p0; got_n = nn;
+    return true;
+}
+
 bool Ds41Pipeline::sync_head_state(int col0, int n, std::string & err) {
     if (!head_offload()) return true;
     Ds41Dense & tail = dense(n_stages() - 1);

@@ -2008,6 +2008,11 @@ int main(int argc, char ** argv) {
     // the layer-major batch width for THIS turn: PB, clamped per request by the VRAM actually free (the --serve loop
     // sets it; a one-shot run keeps PB)
     int pb_cap = PB;
+    // the network split's prompt prelude (STRATA_SPLIT_PRELUDE=1 on the master): the next feed's first `split_prelude`
+    // tokens are phase A (enc-skip: layers 21-39 run nothing for them), so the master runs nothing for them and the
+    // worker reads them at ITS OWN width (its card's free VRAM, not the master's) and sends only the shadow layers'
+    // rows ('SPH2').  The master sets it per feed and sends it with PBCP; the worker takes it from there.
+    int split_prelude = 0;
     // STRATA_VRAM_TRACE=1: every allocation-relevant step prints the free VRAM (debugging a shared card)
     const bool vram_trace = std::getenv("STRATA_VRAM_TRACE") != nullptr;
     auto vram_log = [&](const char * where, int a) {
@@ -2066,18 +2071,58 @@ int main(int argc, char ** argv) {
     auto feed = [&](const int * ids, int n, int pos0, const std::function<void(int)> & progress,
                     std::vector<float> * all_logits) -> bool {
         if (Ds41SplitIO::get().net_back && Ds41SplitIO::get().depth == 0) {   // the worker must cut the prompt the same way
-            const int32_t pc = pb_cap;
-            Ds41SplitIO::get().put(Ds41SplitIO::kPbcap, &pc, 4);
+            static const bool prelude_on = std::getenv("STRATA_SPLIT_PRELUDE") && std::getenv("STRATA_SPLIT_PRELUDE")[0] == '1';
+            split_prelude = 0;
+            if (prelude_on && enc_skip && PB > 1 && !all_logits && tail_keep == 0 && !feed_yield && !persistent_chunk &&
+                (int64_t) n - ER >= SB)
+                split_prelude = (int) (((int64_t) n - ER) / SB * SB);
+            const int32_t pc[2] = { (int32_t) pb_cap, (int32_t) split_prelude };
+            Ds41SplitIO::get().put(Ds41SplitIO::kPbcap, pc, 8);
         }
+        // the worker's own width for the prelude (its free VRAM after the cache was released, the serve's width line)
+        int prelude_w = 0;
+        const double t_prelude0 = now_ms();
+        if (split_prelude > 0 && Ds41SplitIO::get().net_front) {
+#ifdef STRATA_ENABLE_CUDA
+            cudaSetDevice(pipe.stages[0].cuda_device);
+#endif
+            size_t fr = 0, tot = 0;
+            ggml_backend_dev_memory(ggml_backend_get_device(pipe.stages[0].backend), &fr, &tot);
+            const double room = (double) fr - a.vram_margin_gib * 1073741824.0 - 4.3 * 1073741824.0;
+            int w = (int) std::max<double>(SB, room / (0.95 * 1048576.0));
+            static const int w_max = std::getenv("STRATA_SPLIT_FRONT_PB") ? std::atoi(std::getenv("STRATA_SPLIT_FRONT_PB")) : PB;
+            w = std::min(w, std::min(PB, std::max(SB, w_max)));
+            prelude_w = std::max(SB, w / SB * SB);
+            std::fprintf(stderr, "split prelude: %d of %d new tokens at width %d (%.2f GiB free, master's width %d)\n",
+                         split_prelude, n, prelude_w, fr / 1073741824.0, pb_cap);
+        }
+        int prelude_blobs = 0;
         Ds41SplitCall split_call(Ds41SplitIO::kFeed, n, pos0, ids, n);   // STRATA_SPLIT_RECORD
         feed_stopped = -1;
         for (int c0 = 0; c0 < n; ) {
             if (stop_prefill()) return false;
             bool yield_here = false;
             int completed_last_row = 0;
+            const bool pre = c0 < split_prelude;
+            if (pre && Ds41SplitIO::get().net_back) {   // the prelude on the master: the worker's rows, nothing to run
+                int p = -1, gn = 0;
+                if (!pipe.sync_prelude_rows(0, 0, p, gn, ferr)) return false;
+                if (p != pos0 + c0 || gn < 1 || c0 + gn > split_prelude) {
+                    ferr = "split prelude: the worker's rows at " + std::to_string(p) + "+" + std::to_string(gn) + ", expected " +
+                           std::to_string(pos0 + c0) + " (prelude " + std::to_string(split_prelude) + ")";
+                    return false;
+                }
+                ++prelude_blobs;
+                c0 += gn;
+                progress(c0);
+                if (c0 == split_prelude)
+                    std::fprintf(stderr, "split prelude: %d of %d new tokens from the worker in %.2f s (%d batches)\n",
+                                 split_prelude, n, (now_ms() - t_prelude0) / 1000.0, prelude_blobs);
+                continue;
+            }
             if (PB > 1 && n - c0 >= 2) {
                 // ---- layer-major: up to B tokens of every layer, the experts run once per layer over the whole batch
-                int B = std::min(pb_cap, n - c0);
+                int B = pre ? std::min(prelude_w, split_prelude - c0) : std::min(pb_cap, n - c0);
                 // The batch must FIT: its state columns (~0.31 MiB a column) and its graph (~0.17 MiB a column,
                 // 8192 -> 1424 MiB) come out of whatever is left after everything else sharing the card (a
                 // desktop's STT server, DSpark's 2.9 GB, the dense half).  A batch that does not fit is retried at
@@ -2089,7 +2134,7 @@ int main(int argc, char ** argv) {
                 // past the enc-skip cut, which rounds down to one, and run layers 20-39 - another sweep of their experts)
                 // and before the replay window (else this batch and the last both run layers 20-39)
                 auto halve = [&](int b) { return wide ? std::max(SB, b / 2 / SB * SB) : std::max(SB, b / 2); };
-                if (wide && B < n - c0) {
+                if (wide && B < n - c0 && !pre) {
                     B = std::max(SB, B / SB * SB);
                     if (enc_skip && n - c0 - B < ER && pb_cap >= ER + SB) {
                         const int b2 = (int) ((n - c0 - ER) / SB * SB);
@@ -2099,7 +2144,7 @@ int main(int argc, char ** argv) {
                 for (;;) {
                     // a DSpark batch seed is read off the final layer-major batch; a 1-token remainder would run on the
                     // chunk path and capture nothing (prompt = batch + 1: "DSpark batch seed captured nothing", #53)
-                    if (bcap_n > 0 && n - c0 - B == 1 && B > 2) --B;
+                    if (!pre && bcap_n > 0 && n - c0 - B == 1 && B > 2) --B;
                     const auto set_cols = [&](int cols) -> bool {
                         if (!pipe.enabled()) {
                             if (cols <= dense.columns()) return true;
@@ -2254,7 +2299,15 @@ int main(int argc, char ** argv) {
                         }
                     }
                 }
-                if (Ds41SplitIO::get().net_front && !ds41_sync_stages(pipe, 0, 1, 0, B, ferr)) return false;   // STRATA_SPLIT_NET_FRONT
+                if (Ds41SplitIO::get().net_front) {   // STRATA_SPLIT_NET_FRONT
+                    if (pre) {
+                        int p = -1, gn = 0;
+                        if (!pipe.sync_prelude_rows(0, B, p, gn, ferr)) return false;
+                        if (++prelude_blobs, c0 + B == split_prelude)
+                            std::fprintf(stderr, "split prelude: %d tokens read in %.2f s (%d batches)\n", split_prelude,
+                                         (now_ms() - t_prelude0) / 1000.0, prelude_blobs);
+                    } else if (!ds41_sync_stages(pipe, 0, 1, 0, B, ferr)) return false;
+                }
                 fd_dense += now_ms() - t0;
                 const double tl = now_ms();
                 if (all_logits) {   // every row, one sub-batch at a time (a B-wide head would need a ~2 GiB buffer)
@@ -2340,8 +2393,12 @@ int main(int argc, char ** argv) {
             progress(c0);
             if (yield_here) { feed_stopped = c0; break; }
         }
-        if (dc.elastic_cols) {   // back to S columns
+        if (dc.elastic_cols) {   // back to S columns - every stage's (`dense` is the last stage's: a layer split's first
+            // stage kept its widest batch's columns into the decode, 0.32 MiB a column of the VRAM cache's room - the
+            // network worker's 11,776-column prelude left 159 fewer experts in VRAM, 2026-12-16)
             if (!dense.set_columns(0)) { ferr = dense.last_error(); return false; }
+            for (int st = 0; pipe.enabled() && st < pipe.n_stages(); ++st)
+                if (&pipe.dense(st) != &dense && !pipe.dense(st).set_columns(0)) { ferr = pipe.dense(st).last_error(); return false; }
             if (rdev1) rdev1 = dense.routed_dev();
         }
         // every stage's chunk region (a layer split's later stage held its 3 GiB prestage region into the decode, where
@@ -2828,6 +2885,7 @@ int main(int argc, char ** argv) {
                     case Ds41SplitIO::kFeed: {
                         const double tf = now_ms();
                         ok = feed(v + 2, v[0], v[1], [](int) {}, nullptr);
+                        split_prelude = 0;
                         feed_ms += now_ms() - tf;
                         // the expert counts below are the decode's (the prompt batch's misses would swamp the hit rate)
                         for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).reset_stats();
@@ -2896,7 +2954,10 @@ int main(int argc, char ** argv) {
                     }
                     case Ds41SplitIO::kPbcap:   // the master's cut of the next prompt (its free VRAM chose it)
                         if (rb.size() < 4 || v[0] < 1 || v[0] > PB) { ferr = "prompt batch " + std::to_string(rb.size() >= 4 ? v[0] : -1) + " > this worker's " + std::to_string(PB); ok = false; }
-                        else pb_cap = v[0];
+                        else {
+                            pb_cap = v[0];
+                            split_prelude = rb.size() >= 8 ? v[1] : 0;   // (the master's prelude for the next FEED)
+                        }
                         break;
                     case Ds41SplitIO::kBias: {   // the network master's apply_bias: the same switch on this machine's sets
                         float bv[4] = { 0, 0, 0, 0 };
@@ -4527,6 +4588,9 @@ int main(int argc, char ** argv) {
                     return std::min(PB, std::max(SB, std::min(fit_line, fit_g)));
                 };
                 pb_cap = fit_cap(frb);
+                // STRATA_SERVE_PB_MAX=N (diagnostic): this turn's width at most N (the A/B of a width change alone)
+                if (static const int pb_max = std::getenv("STRATA_SERVE_PB_MAX") ? std::atoi(std::getenv("STRATA_SERVE_PB_MAX")) : 0; pb_max >= SB)
+                    pb_cap = std::min(pb_cap, pb_max);
                 // keep-cache's borrow (need, above) can come up short by the time the width is taken: free VRAM moves
                 // with the desktop and the driver's own frees (2026-10-27: a 1421-token turn split 1143 + 278 and paid a
                 // second sweep of the expert tier, +4.1 s).  Borrow the rest once - both terms here, + one segment.
