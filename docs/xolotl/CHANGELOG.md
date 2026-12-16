@@ -4,6 +4,14 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## December 2026
 
+- **16 Dec** - DeepSeek-V4.1 layer split, conversation cache: (1) image conversations are parked too, with their pictures'
+  identities (a record matches only the same pictures; the network worker gets them in PARK / RSTR): picture chat ->
+  side request -> next turn 20.8 -> 1.0 s, 0 -> 9,093 reused; the same text with another picture is not reused.  (2)
+  `STRATA_SERVE_PREFIX_SAVE=2` splits a NEW head from `STRATA_SERVE_PREFIX_MIN` (1024) tokens; the 4096 gap is for reads
+  that continue a conversation: a 3.3K few-shot head 15.9-17.2 s every request -> 5.0-5.4 s from the second.  (3) The
+  serve configs set the existing `STRATA_SERVE_REWIND1=1`: a thinking chat without tools re-read everything from its
+  third turn (the template re-renders the previous `<think>` as `</think>`): turn 3 37.0 -> 18.2 s, 0 -> 9,168 reused.
+
 - **16 Dec** - DeepSeek-V4.1: `STRATA_SERVE_PREFIX_SAVE=2` (opt-in) saves a boundary at the LAST user turn, on the pool
   (one stage) and on a layer split's conversation cache (both machines of the network split).  A client that sends the
   same long head with only another last user turn each time re-read the whole head: 1214 IQ3_XXS, network split, 29.1K

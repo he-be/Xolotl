@@ -12,8 +12,16 @@ namespace {
 using Clock = std::chrono::steady_clock;
 }  // namespace
 
+std::vector<strata::core::ConversationImageKey> ds41_image_keys(const std::vector<uint64_t> & ident, size_t n) {
+    std::vector<strata::core::ConversationImageKey> k;
+    const size_t m = std::min(n, ident.size());
+    for (size_t i = 0; i < m; ++i)
+        if (ident[i] != 0) k.push_back({ (int64_t) i, ident[i] });
+    return k;
+}
+
 size_t Ds41ConvImage::bytes() const {
-    size_t n = ids.size() * sizeof(int32_t) + stage0.size() + snap_logits.size() * sizeof(float);
+    size_t n = ids.size() * sizeof(int32_t) + imgs.size() * sizeof(strata::core::ConversationImageKey) + stage0.size() + snap_logits.size() * sizeof(float);
     for (const auto & s : later_stages) n += s.size();
     for (const auto & c : checkpoints) n += c.bytes();
     return n;
@@ -70,6 +78,7 @@ strata::core::SavedConversation Ds41ConversationServe::pack(const Ds41ConvImage 
     saved.layer_lo = 0;
     saved.layer_hi = 0;
     saved.live.ids = img.ids;
+    saved.live.imgs = img.imgs;
     saved.checkpoints = img.checkpoints;
     saved.live.gdn = img.stage0;
     for (const auto & st : img.later_stages) {
@@ -82,6 +91,7 @@ strata::core::SavedConversation Ds41ConversationServe::pack(const Ds41ConvImage 
 
 bool Ds41ConversationServe::unpack(const strata::core::SavedConversation & saved, Ds41ConvImage & out) const {
     out.ids = saved.live.ids;
+    out.imgs = saved.live.imgs;
     out.checkpoints = saved.checkpoints;
     out.stage0.assign(saved.live.gdn.begin(), saved.live.gdn.end());   // SharedBytes since #89: copy the bytes out
     out.later_stages.clear();
@@ -91,7 +101,8 @@ bool Ds41ConversationServe::unpack(const strata::core::SavedConversation & saved
 }
 
 bool Ds41ConversationServe::park_live(Ds41Pipeline & pipe, const std::vector<int> & live_ids, int snap_len,
-                                      int64_t positions, const std::vector<float> & snap_logits, std::string & err) {
+                                      int64_t positions, const std::vector<float> & snap_logits, std::string & err,
+                                      const std::vector<strata::core::ConversationImageKey> & imgs) {
     if (!enabled() || snap_len < 1 || (int64_t) live_ids.size() < snap_len) return true;
     if (!wants((int64_t) live_ids.size())) {
         std::fprintf(stderr,
@@ -101,6 +112,8 @@ bool Ds41ConversationServe::park_live(Ds41Pipeline & pipe, const std::vector<int
     }
     Ds41ConvImage img;
     img.ids.assign(live_ids.begin(), live_ids.begin() + snap_len);
+    for (const auto & k : imgs)
+        if (k.start < snap_len) img.imgs.push_back(k);
     img.snap_logits = snap_logits;
     img.snap_pos = snap_len;
     const size_t est = img.bytes() + 4096;
@@ -124,16 +137,18 @@ bool Ds41ConversationServe::park_live(Ds41Pipeline & pipe, const std::vector<int
     }
     std::fprintf(stderr,
                  "strata serve: conversation cache: parked %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu "
-                 "snapshot_bytes=%zu reused_kv_bytes=0\n",
+                 "snapshot_bytes=%zu reused_kv_bytes=0%s\n",
                  img.ids.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), cache_.size(),
-                 cache_.bytes(), cache_.evictions(), snap_bytes);
+                 cache_.bytes(), cache_.evictions(), snap_bytes,
+                 img.imgs.empty() ? "" : (" image_positions=" + std::to_string(img.imgs.size())).c_str());
     return true;
 }
 
-int Ds41ConversationServe::try_restore(Ds41Pipeline & pipe, const std::vector<int> & prompt, std::vector<int> & live_out,
-                                       int & snap_len_out, std::vector<float> & snap_logits_out, std::string & err) {
+int Ds41ConversationServe::try_restore(Ds41Pipeline & pipe, const std::vector<int> & prompt, const std::vector<uint64_t> & ident,
+                                       std::vector<int> & live_out, int & snap_len_out, std::vector<float> & snap_logits_out,
+                                       std::string & err) {
     if (!enabled()) return 0;
-    std::vector<strata::core::ConversationImageKey> imgs;
+    const auto imgs = ds41_image_keys(ident, prompt.size());
     const auto match = cache_.best(prompt, imgs, true);
     if (match.tokens <= 0) return 0;
     strata::core::SavedConversation saved = cache_.take(match.index);
@@ -151,17 +166,19 @@ int Ds41ConversationServe::try_restore(Ds41Pipeline & pipe, const std::vector<in
     return (int) match.tokens;
 }
 
-int Ds41ConversationServe::try_restore_net(Ds41Pipeline & pipe, const std::vector<int> & prompt, std::vector<int> & live_out,
-                                           int & snap_len_out, std::vector<float> & snap_logits_out, std::string & err,
-                                           const std::function<bool(const std::vector<int32_t> &)> & remote) {
+int Ds41ConversationServe::try_restore_net(Ds41Pipeline & pipe, const std::vector<int> & prompt, const std::vector<uint64_t> & ident,
+                                           std::vector<int> & live_out, int & snap_len_out, std::vector<float> & snap_logits_out,
+                                           std::string & err,
+                                           const std::function<bool(const std::vector<int32_t> &,
+                                                                    const std::vector<strata::core::ConversationImageKey> &)> & remote) {
     if (!enabled()) return 0;
-    std::vector<strata::core::ConversationImageKey> imgs;
+    const auto imgs = ds41_image_keys(ident, prompt.size());
     const auto match = cache_.best(prompt, imgs, true);
     if (match.tokens <= 0) return 0;
     strata::core::SavedConversation saved = cache_.take(match.index);
     Ds41ConvImage img;
     if (!unpack(saved, img)) return 0;
-    if (!remote(img.ids)) {
+    if (!remote(img.ids, img.imgs)) {
         std::fprintf(stderr, "strata serve: conversation cache: the worker has no copy of the %zu-token conversation (dropped)\n",
                      img.ids.size());
         return 0;
@@ -178,15 +195,16 @@ int Ds41ConversationServe::try_restore_net(Ds41Pipeline & pipe, const std::vecto
     return (int) match.tokens;
 }
 
-bool Ds41ConversationServe::restore_exact(Ds41Pipeline & pipe, const std::vector<int32_t> & ids, std::string & err) {
+bool Ds41ConversationServe::restore_exact(Ds41Pipeline & pipe, const std::vector<int32_t> & ids,
+                                         const std::vector<strata::core::ConversationImageKey> & imgs, std::string & err) {
     if (!enabled() || ids.empty()) return false;
     std::vector<int> prompt(ids.begin(), ids.end());
     prompt.push_back(-1);   // best() matches a conversation only when the prompt goes past it (its last token starts the next pass)
-    std::vector<strata::core::ConversationImageKey> imgs;
     const auto match = cache_.best(prompt, imgs, true);
     if (match.tokens <= 0) return false;
     strata::core::SavedConversation saved = cache_.take(match.index);
-    if (saved.live.ids.size() != ids.size() || !std::equal(ids.begin(), ids.end(), saved.live.ids.begin())) {
+    if (saved.live.ids.size() != ids.size() || !std::equal(ids.begin(), ids.end(), saved.live.ids.begin()) ||
+        saved.live.imgs != imgs) {
         cache_.put(std::move(saved));   // another conversation: back where it was (now the most recent)
         return false;
     }
