@@ -67,6 +67,9 @@ struct Ds41SplitIO {
         kSnapRestore = 0x53524e53,   // 'SNRS' (network) every stage goes back to its snapshot
         kVision = 0x53495656,   // 'VVIS' (network) i32 n, i64 pos[n], f32 rows[n * n_embd]: this request's image rows
         kVisClear = 0x4c435656, // 'VVCL' (network) no image rows
+        kKeep = 0x5045454b,     // 'KEEP' (network) i32 new tokens: the next prompt batch keeps the cache - the worker lends
+                                // its own cache's tail (its own need) instead of releasing it (kRelease)
+        kRegrow = 0x57524752,   // 'RGRW' (network) the kept batch is done: the worker refills its tail (else re-seeds)
     };
     std::FILE * w = nullptr;
     std::FILE * r = nullptr;

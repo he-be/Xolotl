@@ -2857,6 +2857,28 @@ int main(int argc, char ** argv) {
             const bool pass_log = std::getenv("STRATA_SPLIT_REPLAY_PASSES") && std::getenv("STRATA_SPLIT_REPLAY_PASSES")[0] == '1';
             std::vector<float> w_vis_rows;     // the network worker's copy of the master's image rows (set_vision keeps a pointer)
             std::vector<int64_t> w_vis_pos;
+            bool w_kept = false;   // KEEP: this worker's cache lends its tail to the current batch (RGRW / OPEN refill it)
+            // the kept cache back: the evicted tail refilled; on a failure the cache is released and seeded again
+            auto w_regrow = [&]() -> bool {
+                w_kept = false;
+                for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).release_pass();
+                const double t0 = now_ms();
+                int64_t back = 0;
+                for (int st = 0; st < pipe.n_stages(); ++st) {
+                    std::string sk;
+                    const int64_t r = pipe.tier(st).regrow_cache(sk);
+                    if (r < 0) {
+                        std::fprintf(stderr, "split keep: regrow stage %d: %s - re-seeding\n", st, sk.c_str());
+                        for (int s2 = 0; s2 < pipe.n_stages(); ++s2) pipe.tier(s2).release_cache();
+                        return open_cache();
+                    }
+                    back += r;
+                }
+                std::fprintf(stderr, "split keep: %lld experts refilled in %.0f ms\n", (long long) back, now_ms() - t0);
+                bias_now = true;
+                apply_bias();
+                return true;
+            };
             // STRATA_SPLIT_REPLAY_LOOPS=n: replay the whole record n times in the one process (the first request's
             // warm-up apart from the request itself)
             int loops = std::getenv("STRATA_SPLIT_REPLAY_LOOPS") ? std::max(1, std::atoi(std::getenv("STRATA_SPLIT_REPLAY_LOOPS"))) : 1;
@@ -2905,11 +2927,43 @@ int main(int argc, char ** argv) {
                         break;
                     }
                     case Ds41SplitIO::kOpen:
-                        ok = open_cache();
+                        ok = w_kept ? w_regrow() : open_cache();
                         if (ok && io.net_front) { io.put(Ds41SplitIO::kOpened, nullptr, 0); ok = io.net_flush(); }
                         break;
                     case Ds41SplitIO::kRelease:
                         for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache();
+                        w_kept = false;
+                        break;
+                    case Ds41SplitIO::kKeep: {   // lend this card's cache tail for the batch (the serve's keep-cache need)
+                        const int kdh = rb.size() >= 4 ? v[0] : PB;
+                        static const double keep_big = std::getenv("STRATA_SERVE_KEEP_BASE_GIB") ? std::atof(std::getenv("STRATA_SERVE_KEEP_BASE_GIB")) : 4.3;
+                        static const double keep_small = std::getenv("STRATA_SERVE_KEEP_SMALL_GIB") ? std::atof(std::getenv("STRATA_SERVE_KEEP_SMALL_GIB")) : 1.5;
+                        static const int keep_small_tok = std::getenv("STRATA_SERVE_KEEP_SMALL_TOK") ? std::atoi(std::getenv("STRATA_SERVE_KEEP_SMALL_TOK")) : 512;
+                        const double need = ((kdh <= keep_small_tok ? keep_small : keep_big) * 1073741824.0 +
+                                             0.95 * 1048576.0 * (double) std::min(kdh, PB)) + a.vram_margin_gib * 1073741824.0;
+                        int64_t out = 0;
+                        bool kept_all = true;
+                        std::string sk;
+                        for (int st = 0; st < pipe.n_stages() && kept_all; ++st) {
+                            if (pipe.tier(st).cache_bytes() <= 0) continue;   // the empty stage
+                            const int64_t g = pipe.tier(st).shrink_cache_for((int64_t) need, sk);
+                            if (g < 0) kept_all = false; else out += g;
+                        }
+                        if (kept_all) {
+                            w_kept = true;
+                            int64_t stay = 0; for (int st = 0; st < pipe.n_stages(); ++st) stay += pipe.tier(st).resident();
+                            std::fprintf(stderr, "split keep: a %d-token batch: %lld tail slots out, %lld experts stay\n", kdh,
+                                         (long long) out, (long long) stay);
+                        } else {
+                            std::fprintf(stderr, "split keep: %s - releasing the cache\n", sk.c_str());
+                            for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache();
+                            w_kept = false;
+                        }
+                        bias_now = a.bias_prompt > 0;   // (the master's apply_bias follows as BIAS anyway)
+                        break;
+                    }
+                    case Ds41SplitIO::kRegrow:
+                        ok = w_kept ? w_regrow() : open_cache();
                         break;
                     case Ds41SplitIO::kReqEnd: report(); io.hand_report("worker"); break;
                     case Ds41SplitIO::kFull: pipe.full_import = true; break;
@@ -4264,11 +4318,21 @@ int main(int argc, char ** argv) {
             // coldest experts and a batch-time admission could duplicate a saved one) - it needs --no-vram-lru for now.
             static const bool pb_graph = !(std::getenv("STRATA_PB_GRAPH") && std::atoi(std::getenv("STRATA_PB_GRAPH")) == 0);
             bool kept = false;
+            bool net_keep = false;   // STRATA_SPLIT_NET_BACK: the worker keeps (lends) its own cache this turn (KEEP / RGRW)
             if (Ds41MoeTier::keep_cache_mode() && !by_step && dh >= 2 && !(defer_vram && cache_open))
                 std::fprintf(stderr, "serve: keep-cache: not applicable (deferred VRAM %d, cache open %d)\n", (int) defer_vram,
                              (int) cache_open);
             if (!by_step && defer_vram && cache_open && dh >= 2) {
                 static const int keep_max = std::getenv("STRATA_SERVE_KEEP_MAX") ? std::atoi(std::getenv("STRATA_SERVE_KEEP_MAX")) : 4096;
+                // the network split: the worker decides its own lend from the turn's size (its card, its cache) - whether
+                // this machine keeps its cache or not.  Before 2026-12-16 the master's empty stage (no cache) refused
+                // the keep and its kRelease emptied the worker's 3090 for every prompt (and re-seeded it after: 0.65 s)
+                if (Ds41SplitIO::get().net_back && Ds41SplitIO::get().depth == 0 && Ds41MoeTier::keep_cache_mode() &&
+                    dh <= keep_max && !mc.cpu_only) {
+                    const int32_t kd = dh;
+                    Ds41SplitIO::get().put(Ds41SplitIO::kKeep, &kd, 4);
+                    net_keep = true;
+                }
                 if (Ds41MoeTier::keep_cache_mode() && dh <= keep_max && !mc.cpu_only) {
                     // the batch's fixed VRAM need: 4.3 GiB sizes a wide batch (less VRAM and a 1-2K turn splits into 512-column
                     // sweeps that stream every expert again per sweep); a turn of <= STRATA_SERVE_KEEP_SMALL_TOK (512) new tokens
@@ -4303,6 +4367,7 @@ int main(int argc, char ** argv) {
                         std::string sk;
                         // after a LEND (rb21) the lent tail is a part of this borrow: evict only the rest of it
                         const int64_t lt = lent.empty() ? 0 : lent[(size_t) st];
+                        if (pipe.enabled() && pipe.tier(st).cache_bytes() <= 0) continue;   // a split's empty stage: no cache
                         const int64_t gs = keep_fixed ? pipe.tier(st).shrink_cache_for((int64_t) give - lt, sk, lt > 0, true)
                                                       : pipe.tier(st).shrink_cache_for((int64_t) need, sk, lt > 0);
                         if (gs < 0) { shrink_ok = false; kerr = sk.empty() ? kerr : sk; g = -1; break; }
@@ -4329,7 +4394,7 @@ int main(int argc, char ** argv) {
                     }
                 }
                 if (!kept) {
-                    { if (Ds41SplitIO::get().rec()) Ds41SplitIO::get().put(Ds41SplitIO::kRelease, nullptr, 0); for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache(); }
+                    { if (Ds41SplitIO::get().rec() && !net_keep) Ds41SplitIO::get().put(Ds41SplitIO::kRelease, nullptr, 0); for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache(); }
                     cache_open = false;
 #if defined(DS41_HAVE_DSPARK)
                     // STRATA_SERVE_DSPARK_EVICT=N (s6, opt-in until measured; 0 = off): a batch of >= N new tokens also
@@ -4601,6 +4666,7 @@ int main(int argc, char ** argv) {
                     int64_t more = 0;
                     std::string me;
                     for (int st = 0; st < pipe.n_stages(); ++st) {
+                        if (pipe.enabled() && pipe.tier(st).cache_bytes() <= 0) continue;   // a split's empty stage
                         const int64_t gs = pipe.tier(st).shrink_cache_for((int64_t) need2, me, true);
                         if (gs < 0) break;
                         more += gs;
@@ -4750,6 +4816,7 @@ int main(int argc, char ** argv) {
                         kerr = sk;
                     }
                 }
+                if (net_keep && !regrow_hard_fail) Ds41SplitIO::get().put(Ds41SplitIO::kRegrow, nullptr, 0);
                 if (regrow_hard_fail) {
                     std::fprintf(stderr, "serve: keep-cache regrow hard-fail - re-seeding\n");
                     { if (Ds41SplitIO::get().rec()) Ds41SplitIO::get().put(Ds41SplitIO::kRelease, nullptr, 0); for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache(); }
