@@ -2926,7 +2926,9 @@ int main(int argc, char ** argv) {
                                          pv_st[0][P] - d0, pv_st[1][P] - t0);
                         break;
                     }
-                    case Ds41SplitIO::kOpen:
+                    case Ds41SplitIO::kOpen:   // (an open cache - the worker's own seed at ready - goes first: a seed over it
+                        // found 2 GiB free and left no cache, 2026-12-16; the master's ready seed sends OPEN right after)
+                        if (!w_kept) for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache();
                         ok = w_kept ? w_regrow() : open_cache();
                         if (ok && io.net_front) { io.put(Ds41SplitIO::kOpened, nullptr, 0); ok = io.net_flush(); }
                         break;
@@ -2963,6 +2965,7 @@ int main(int argc, char ** argv) {
                         break;
                     }
                     case Ds41SplitIO::kRegrow:
+                        if (!w_kept) for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache();
                         ok = w_kept ? w_regrow() : open_cache();
                         break;
                     case Ds41SplitIO::kReqEnd: report(); io.hand_report("worker"); break;
