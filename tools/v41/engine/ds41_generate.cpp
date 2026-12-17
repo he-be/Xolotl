@@ -4885,11 +4885,18 @@ int main(int argc, char ** argv) {
                         if (i > reused && i >= prefix_min && i - reused >= 2 && total - i >= 2) pfx = i;
                         break;
                     }
-            } else if (prefix_last && (pool_on || prefix_conv) && NS <= 0 && !is_vision && !mix_read &&
-                       tail_keep == 0 && total > reused + 1 && !has_image_ids(rid)) {
+            } else if (prefix_last && (pool_on || prefix_conv) && NS <= 0 && !mix_read &&
+                       tail_keep == 0 && total > reused + 1) {
                 int i = total - 1;
                 while (i > 0 && std::find(prefix_toks.begin(), prefix_toks.end(), ids[(size_t) i]) == prefix_toks.end()) --i;
-                if (i >= prefix_min && total - i >= 2) {
+                // 2026-12-17: a picture AFTER the boundary no longer rules the boundary out - the head [0, i) is text, so
+                // its record is a text record, and the picture is read on from i as in a resumed image conversation
+                // (same system prompt, another picture + text each request: "reuse lcp=614 ... -> reused=0").  A head
+                // that holds a picture itself still gets no boundary.
+                const bool head_has_image = std::any_of(rid.begin(), rid.begin() + std::min<size_t>(rid.size(), (size_t) std::max(i, 0)),
+                                                        [](uint64_t v) { return v != 0; });
+                if (is_vision && !id_reuse) i = 0;   // no position identities: an image prompt cannot be matched
+                if (i >= prefix_min && total - i >= 2 && !head_has_image) {
                     // a NEW head (nothing reused) gets its boundary from STRATA_SERVE_PREFIX_MIN up (a 3.3K-token few-shot
                     // head re-read every request, 16 s each, 2026-12-16); a read that continues a conversation only when
                     // it brings >= STRATA_SERVE_PREFIX_GAP new tokens (its turns would pay the extra batch otherwise)
