@@ -4,6 +4,51 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## December 2026
 
+- **18 Dec** - `STRATA_ROUTE_FUSE=1` routes as the stock chain again (#210) : the fused DS4.1 router took softplus as
+  `logf(1 + expf(x))` while llama.cpp's `op_softplus` became `log1pf(expf(x))` (74bca3950, inside our pin), so the fused
+  op drifted from the stock router on every GPU (57 % of router logits in [-12, 12] gave a different score under
+  `-use_fast_math`, up to 1 % relative, worst for negative logits) - enough to flip near-tie expert picks.  One line in the
+  ggml patch.  Default (fuse off) unchanged.  Credit @Adamyno (traced the logit drift to ROUTE_FUSE on sm_75).
+
+- **18 Dec** - RTX 20 (sm_75) builds the whole tree (#209) : m16n8k16 MMAs become two m16n8k8 on Turing
+  (`exl3_gemv.cu`, `dense_kernels.cu`, `inkling_fused.cu`; bit-identical on a test tile), cp.async becomes a plain copy,
+  and the dense flash attention turns itself off where a block cannot opt in to 99 KB of shared memory
+  (`STRATA_DENSE_TC_ATTN=1` forces it).  Q2_K Engram tables in both DS4.1 readers (#211).  macOS: `MADV_HUGEPAGE`
+  guarded in layer.cpp.  Credit @Adamyno (the sm_75 report and the Q2_K reader).
+
+- **17 Dec** - Inkling serve: a thinking block after the answer is reasoning, and the budget bounds it : Inkling is
+  looped and writes more than one thinking block; after answer text began, a later block reached the client as answer
+  text (a 401K live session saw a 5,270-token deliberation dumped into the answer and cancelled).  Every thinking
+  block - before or after the answer - is now emitted as reasoning items, and `InklingOutputParser.state` reads
+  "reasoning" while any thinking block is open, so the thinking budget, the wrap-up, the reasoning loop check and a
+  forced call treat a re-opened block as they do the first.  Validation: tests/test_inkling_serve.py 35 passing
+  (was 33; one assertion flipped, two added); live, a looping turn ended on its own (`reasoning_recoveries` 1, repeat
+  coverage 0.389, finish stop) and a `reasoning_budget_tokens` 8 request wrapped up and answered.  Not run: a live
+  post-answer re-open (unit-tested; the live proof is indirect - the loop detector saw the loop in the reasoning
+  channel).  Credit @mehzhure (the live 401K report).
+
+- **17 Dec** - Inkling engine: an ADAPT turn that ends mid-plain no longer re-reads the whole prompt : a request that
+  ends while adaptive drafting runs plain steps leaves the drafter's queued context unflushed (up to 16 positions
+  behind); the next request appends, `dspark_rewind` refuses to move ahead of the drafter, and the reset path re-reads
+  the entire prompt.  Live at 385K: every append-eligible turn cost 400.1-428.5 s with 0 reused; after flushing the
+  queue at request end (`spec_flush`, one call), the same session appended with 384,691 of 385,454 reused (99.8 %) and
+  a 1.75 s prompt.  Found and verified with the new `XOLOTL_INKLING_RESUME_DEBUG` lines.  Output text unchanged: the
+  flush only feeds the drafter the context it was owed.  Credit @mehzhure (the live 385K session and reports).
+
+- **17 Dec** - Inkling engine: `XOLOTL_INKLING_RESUME_DEBUG` logs every resume decision (opt-in) : ids / fed / common
+  sizes, each checkpoint's verdict (`pos>common`, `toks!=ids`, eligible), the append / checkpoint / reset outcome, the
+  drafter rewind result, and checkpoint take / drop.  Off by default; the default path is unchanged.
+
+- **17 Dec** - Inkling: the DSpark window stays at 32,768 (measured) : 65,536 decoded 23.9 against 30.2 tok/s with no
+  acceptance gain (1.01 against 1.00 accepted a step; 65.4 against 83.8 ms a step) on one 381K-token prompt,
+  always-draft, RTX 3090 Ti; 131,072 decoded 8.4 against ~32 tok/s on a live session.  Raising
+  `XOLOTL_DSPARK_WINDOW` only costs speed at long context.  Credit @mehzhure (the live 131,072 number).
+
+- **17 Dec** - Inkling: the DONE line reports the drafter's counts, and /metrics names `--dspark` : the engine's DONE
+  line had literal `0 0` where drafts accepted / offered belong, and strata_control's `engine_info` only knew `--mtp`,
+  so the Monitor said drafting was off while it ran.  Live check: a smoke request reports 15 offered / 11 accepted in
+  /metrics and `drafting: mtp`.  Credit @mehzhure (the live report that exposed both).
+
 - **16 Dec** - DeepSeek-V4.1 layer split, conversation cache: (1) image conversations are parked too, with their pictures'
   identities (a record matches only the same pictures; the network worker gets them in PARK / RSTR): picture chat ->
   side request -> next turn 20.8 -> 1.0 s, 0 -> 9,093 reused; the same text with another picture is not reused.  (2)

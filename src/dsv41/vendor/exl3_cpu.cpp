@@ -1099,7 +1099,427 @@ EXL3_AVX2 void band_avx2_half(const Exl3Part& m, const float* xh, int tc0, int k
     }
     for (int i = 0; i < 128; ++i) out[i] = acc[i];
 }
+// ---------------------------------------------------------------- AVX2 half-integer rates, compile-time (17 Dec 2026)
+// band_avx2_half with the layout resolved at compile time per (K2, row, half): the window words come from only the
+// registers that hold them (vpermd by a constant index, immediate blends), the first-word gather is skipped where all
+// 8 windows sit in one word, and the funnel shift is an immediate where the half's 8 shifts agree.  The byte sum and
+// the FMA are band_avx2_half's in its (slice, row, half) order: the same bits.  On a Zen 3 core 2.3-3.3x
+// band_avx2_half's speed (K1.5 4.19 -> 1.80 ms a 5120 x 2304 matrix, K2.5 5.24 -> 1.99, K3.5 6.65 -> 2.11).
+// STRATA_EXL3_CPU_HALF_TABLE=1 runs band_avx2_half instead (to compare).
+template <int K2>
+struct HalfC {
+    int i0[16][16] = {}, i1[16][16] = {}, sr[16][16] = {};
+};
+template <int K2>
+constexpr HalfC<K2> make_halfc() {
+    HalfC<K2> t{};
+    const int ka = K2 / 2;
+    int S[256] = {};
+    int acc = 0;
+    for (int p = 0; p < 256; ++p) {
+        acc += (K2 & 1) ? ka + (int) ((0xAAAAu >> (p & 15)) & 1u) : ka;
+        S[p] = acc;
+    }
+    const int R = acc, W = R / 32;
+    for (int p = 0; p < 256; ++p) {
+        const int lane = p >> 3, j = p & 7;
+        const int r = (lane & 3) * 2 + (j & 1) + 8 * ((j >> 1) & 1);
+        const int c = (lane >> 2) + 8 * (j >> 2);
+        const int b1 = S[p] + R;
+        t.i0[r][c] = ((b1 - 16) >> 5) % W;
+        t.i1[r][c] = ((b1 - 1) >> 5) % W;
+        t.sr[r][c] = (((b1 - 1) >> 5) + 1) * 32 - b1;
+    }
+    return t;
+}
+template <int K2>
+inline constexpr HalfC<K2> kHalfC = make_halfc<K2>();
+
+template <int K2, int R, int H, int WD, int J>
+constexpr int halfc_mask() {
+    int m = 0;
+    for (int l = 0; l < 8; ++l) {
+        const int w = WD ? kHalfC<K2>.i1[R][8 * H + l] : kHalfC<K2>.i0[R][8 * H + l];
+        if (w / 8 == J) m |= 1 << l;
+    }
+    return m;
+}
+template <int K2, int R, int H, int WD>
+constexpr bool halfc_ident() {
+    for (int l = 0; l < 8; ++l) {
+        const int w = WD ? kHalfC<K2>.i1[R][8 * H + l] : kHalfC<K2>.i0[R][8 * H + l];
+        if (w % 8 != l) return false;
+    }
+    return true;
+}
+template <int K2, int R, int H>
+constexpr bool halfc_one() {   // every window in one word: the first-word term never reaches the low 16 bits
+    for (int l = 0; l < 8; ++l)
+        if (kHalfC<K2>.i0[R][8 * H + l] != kHalfC<K2>.i1[R][8 * H + l] || kHalfC<K2>.sr[R][8 * H + l] > 16) return false;
+    return true;
+}
+template <int K2, int R, int H>
+constexpr int halfc_sh() {   // the half's common shift, -1 if they differ
+    const int s = kHalfC<K2>.sr[R][8 * H];
+    for (int l = 1; l < 8; ++l)
+        if (kHalfC<K2>.sr[R][8 * H + l] != s) return -1;
+    return s;
+}
+// the 8 window words (WD 0 first, 1 last) of row R's half H, in column order
+template <int K2, int R, int H, int WD, int J = 0>
+EXL3_AVX2_INLINE __m256i halfc_gather(const __m256i* P, __m256i acc) {
+    constexpr int NR = (4 * K2 + 7) / 8;
+    if constexpr (J == NR) {
+        return acc;
+    } else {
+        constexpr int m = halfc_mask<K2, R, H, WD, J>();
+        if constexpr (m == 0) {
+            return halfc_gather<K2, R, H, WD, J + 1>(P, acc);
+        } else {
+            constexpr auto& T = kHalfC<K2>;
+            constexpr const int* ix = WD ? T.i1[R] : T.i0[R];
+            __m256i v;
+            if constexpr (halfc_ident<K2, R, H, WD>()) v = P[J];
+            else v = _mm256_permutevar8x32_epi32(
+                    P[J], _mm256_setr_epi32(ix[8 * H] % 8, ix[8 * H + 1] % 8, ix[8 * H + 2] % 8, ix[8 * H + 3] % 8,
+                                            ix[8 * H + 4] % 8, ix[8 * H + 5] % 8, ix[8 * H + 6] % 8, ix[8 * H + 7] % 8));
+            if constexpr (m == 0xff) return v;   // one register holds all 8
+            else return halfc_gather<K2, R, H, WD, J + 1>(P, _mm256_blend_epi32(acc, v, m));
+        }
+    }
+}
+template <int K2, int R, int H>
+EXL3_AVX2_INLINE __m256 halfc_sums(const __m256i* P, const Avx2Consts& k) {
+    constexpr auto& T = kHalfC<K2>;
+    constexpr int sh = halfc_sh<K2, R, H>();
+    const __m256i b = halfc_gather<K2, R, H, 1>(P, _mm256_setzero_si256());
+    __m256i st;
+    if constexpr (halfc_one<K2, R, H>()) {
+        if constexpr (sh == 16) st = _mm256_srli_epi32(b, 16);
+        else if constexpr (sh >= 0) st = _mm256_and_si256(_mm256_srli_epi32(b, sh), k.low16);
+        else st = _mm256_and_si256(_mm256_srlv_epi32(b, _mm256_setr_epi32(T.sr[R][8 * H], T.sr[R][8 * H + 1],
+                     T.sr[R][8 * H + 2], T.sr[R][8 * H + 3], T.sr[R][8 * H + 4], T.sr[R][8 * H + 5], T.sr[R][8 * H + 6],
+                     T.sr[R][8 * H + 7])), k.low16);
+    } else {
+        const __m256i a = halfc_gather<K2, R, H, 0>(P, _mm256_setzero_si256());
+        if constexpr (sh >= 0) {
+            st = _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi32(b, sh), _mm256_slli_epi32(a, 32 - sh)), k.low16);
+        } else {
+            const __m256i vr = _mm256_setr_epi32(T.sr[R][8 * H], T.sr[R][8 * H + 1], T.sr[R][8 * H + 2], T.sr[R][8 * H + 3],
+                                                 T.sr[R][8 * H + 4], T.sr[R][8 * H + 5], T.sr[R][8 * H + 6], T.sr[R][8 * H + 7]);
+            const __m256i vl = _mm256_sub_epi32(_mm256_set1_epi32(32), vr);
+            st = _mm256_and_si256(_mm256_or_si256(_mm256_srlv_epi32(b, vr), _mm256_sllv_epi32(a, vl)), k.low16);
+        }
+    }
+    return _mm256_cvtepi32_ps(
+        _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_mullo_epi32(st, k.mult), k.ones8), k.ones16));
+}
+template <int K2, int R>
+EXL3_AVX2_INLINE void halfc_rows(const __m256i* P, const float* xk, __m256& lo, __m256& hi, const Avx2Consts& k) {
+    if constexpr (R < 16) {
+        const __m256 xv = _mm256_broadcast_ss(xk + R);
+        lo = _mm256_fmadd_ps(halfc_sums<K2, R, 0>(P, k), xv, lo);
+        hi = _mm256_fmadd_ps(halfc_sums<K2, R, 1>(P, k), xv, hi);
+        halfc_rows<K2, R + 1>(P, xk, lo, hi, k);
+    }
+}
+template <int K2>
+EXL3_AVX2 void band_avx2_halfc(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, float* out /* 128 */) {
+    constexpr int W = 4 * K2, NR = (W + 7) / 8;
+    const int ld = m.n / 16;
+    const size_t row_words = (size_t) ld * W;
+    const Avx2Consts k = avx2_consts();
+    const __m256i tail = _mm256_setr_epi32(-1, -1, -1, -1, (W % 8) > 4 ? -1 : 0, (W % 8) > 5 ? -1 : 0, (W % 8) > 6 ? -1 : 0, 0);
+    __m256 acc[8][2];
+    for (int t = 0; t < 8; ++t) acc[t][0] = acc[t][1] = _mm256_setzero_ps();
+    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
+    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
+        const char* pf = (const char*) (row + 4 * row_words);
+        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
+        const float* xk = xh + ks * 16;
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t* w = row + t * W;
+            __m256i P[NR];
+            for (int j = 0; j < NR; ++j)
+                P[j] = (j + 1) * 8 <= W ? _mm256_loadu_si256((const __m256i*) (w + 8 * j))
+                                        : _mm256_maskload_epi32((const int*) (w + 8 * j), tail);
+            __m256 lo = acc[t][0], hi = acc[t][1];
+            halfc_rows<K2, 0>(P, xk, lo, hi, k);
+            acc[t][0] = lo;
+            acc[t][1] = hi;
+        }
+    }
+    for (int t = 0; t < 8; ++t) {
+        _mm256_storeu_ps(out + t * 16, acc[t][0]);
+        _mm256_storeu_ps(out + t * 16 + 8, acc[t][1]);
+    }
+}
+// The half rates' window words regrouped once a tile (17 Dec 2026, K2 >= 5): a half's 8 window words (first or last) are
+// always the words of two residue classes mod K2 (4 periods of 2), K2 such sets in all.  Each set is gathered from the
+// tile's registers once (constant permutes + immediate blends); every half's gather is then one constant vpermd of its
+// set's register, none where the order already matches - instead of a permute a register the half touches and a blend
+// each.  Zen 3, 5120 x 2304: K2.5 1.99 -> 1.73 ms (1 thread), K3.5 2.16 -> 1.92, K4.5 2.53 -> 2.04; K1.5 stays on
+// band_avx2_halfc (2 registers: no gain).  The same bits as band_avx2_halfc / band_avx2_half.
+template <int K2>
+struct HalfCls {
+    int ns = 0;
+    int words[64][8] = {};
+    int set[16][2][2] = {};
+    int lane[16][2][2][8] = {};
+    bool ident[16][2][2] = {};
+};
+template <int K2>
+constexpr HalfCls<K2> make_halfcls() {
+    HalfCls<K2> t{};
+    constexpr auto& T = kHalfC<K2>;
+    unsigned long long masks[64] = {};
+    for (int r = 0; r < 16; ++r)
+        for (int h = 0; h < 2; ++h)
+            for (int wd = 0; wd < 2; ++wd) {
+                int w[8] = {};
+                unsigned long long mk = 0;
+                for (int l = 0; l < 8; ++l) {
+                    w[l] = wd ? T.i1[r][8 * h + l] : T.i0[r][8 * h + l];
+                    mk |= 1ull << w[l];
+                }
+                int s = 0;
+                while (s < t.ns && masks[s] != mk) ++s;
+                if (s == t.ns) {
+                    masks[s] = mk;
+                    for (int l = 0; l < 8; ++l) t.words[s][l] = w[l];
+                    ++t.ns;
+                }
+                t.set[r][h][wd] = s;
+                t.ident[r][h][wd] = true;
+                for (int l = 0; l < 8; ++l) {
+                    int q = 0;
+                    while (t.words[s][q] != w[l]) ++q;
+                    t.lane[r][h][wd][l] = q;
+                    if (q != l) t.ident[r][h][wd] = false;
+                }
+            }
+    return t;
+}
+template <int K2>
+inline constexpr HalfCls<K2> kHalfCls = make_halfcls<K2>();
+
+template <int K2, int S, int J>
+constexpr int halfcls_mask() {
+    int m = 0;
+    for (int l = 0; l < 8; ++l)
+        if (kHalfCls<K2>.words[S][l] / 8 == J) m |= 1 << l;
+    return m;
+}
+template <int K2, int S, int J>
+constexpr bool halfcls_inorder() {
+    for (int l = 0; l < 8; ++l)
+        if (kHalfCls<K2>.words[S][l] / 8 == J && kHalfCls<K2>.words[S][l] % 8 != l) return false;
+    return true;
+}
+// set S's 8 words from the tile registers
+template <int K2, int S, int J = 0>
+EXL3_AVX2_INLINE __m256i halfcls_build(const __m256i* P, __m256i acc) {
+    constexpr int NR = (4 * K2 + 7) / 8;
+    if constexpr (J == NR) {
+        return acc;
+    } else {
+        constexpr int m = halfcls_mask<K2, S, J>();
+        if constexpr (m == 0) {
+            return halfcls_build<K2, S, J + 1>(P, acc);
+        } else {
+            constexpr auto& w = kHalfCls<K2>.words[S];
+            __m256i v;
+            if constexpr (halfcls_inorder<K2, S, J>()) v = P[J];
+            else v = _mm256_permutevar8x32_epi32(P[J], _mm256_setr_epi32(w[0] % 8, w[1] % 8, w[2] % 8, w[3] % 8,
+                                                                          w[4] % 8, w[5] % 8, w[6] % 8, w[7] % 8));
+            if constexpr (m == 0xff) return v;
+            else return halfcls_build<K2, S, J + 1>(P, _mm256_blend_epi32(acc, v, m));
+        }
+    }
+}
+template <int K2, int... S>
+EXL3_AVX2_INLINE void halfcls_all(const __m256i* P, __m256i* C, std::integer_sequence<int, S...>) {
+    ((C[S] = halfcls_build<K2, S>(P, _mm256_setzero_si256())), ...);
+}
+template <int K2, int R, int H, int WD>
+EXL3_AVX2_INLINE __m256i halfcls_gather(const __m256i* C) {
+    constexpr auto& T = kHalfCls<K2>;
+    constexpr int s = T.set[R][H][WD];
+    if constexpr (T.ident[R][H][WD]) return C[s];
+    else {
+        constexpr auto& q = T.lane[R][H][WD];
+        return _mm256_permutevar8x32_epi32(C[s], _mm256_setr_epi32(q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]));
+    }
+}
+template <int K2, int R, int H>
+EXL3_AVX2_INLINE __m256 halfcls_sums(const __m256i* C, const Avx2Consts& k) {
+    constexpr auto& T = kHalfC<K2>;
+    constexpr int sh = halfc_sh<K2, R, H>();
+    const __m256i b = halfcls_gather<K2, R, H, 1>(C);
+    __m256i st;
+    if constexpr (halfc_one<K2, R, H>()) {
+        if constexpr (sh == 16) st = _mm256_srli_epi32(b, 16);
+        else if constexpr (sh >= 0) st = _mm256_and_si256(_mm256_srli_epi32(b, sh), k.low16);
+        else st = _mm256_and_si256(_mm256_srlv_epi32(b, _mm256_setr_epi32(T.sr[R][8 * H], T.sr[R][8 * H + 1],
+                     T.sr[R][8 * H + 2], T.sr[R][8 * H + 3], T.sr[R][8 * H + 4], T.sr[R][8 * H + 5], T.sr[R][8 * H + 6],
+                     T.sr[R][8 * H + 7])), k.low16);
+    } else {
+        const __m256i a = halfcls_gather<K2, R, H, 0>(C);
+        if constexpr (sh >= 0) {
+            st = _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi32(b, sh), _mm256_slli_epi32(a, 32 - sh)), k.low16);
+        } else {
+            const __m256i vr = _mm256_setr_epi32(T.sr[R][8 * H], T.sr[R][8 * H + 1], T.sr[R][8 * H + 2], T.sr[R][8 * H + 3],
+                                                 T.sr[R][8 * H + 4], T.sr[R][8 * H + 5], T.sr[R][8 * H + 6], T.sr[R][8 * H + 7]);
+            const __m256i vl = _mm256_setr_epi32(32 - T.sr[R][8 * H], 32 - T.sr[R][8 * H + 1], 32 - T.sr[R][8 * H + 2],
+                                                 32 - T.sr[R][8 * H + 3], 32 - T.sr[R][8 * H + 4], 32 - T.sr[R][8 * H + 5],
+                                                 32 - T.sr[R][8 * H + 6], 32 - T.sr[R][8 * H + 7]);
+            st = _mm256_and_si256(_mm256_or_si256(_mm256_srlv_epi32(b, vr), _mm256_sllv_epi32(a, vl)), k.low16);
+        }
+    }
+    return _mm256_cvtepi32_ps(
+        _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_mullo_epi32(st, k.mult), k.ones8), k.ones16));
+}
+template <int K2, int R>
+EXL3_AVX2_INLINE void halfcls_rows(const __m256i* C, const float* xk, __m256& lo, __m256& hi, const Avx2Consts& k) {
+    if constexpr (R < 16) {
+        const __m256 xv = _mm256_broadcast_ss(xk + R);
+        lo = _mm256_fmadd_ps(halfcls_sums<K2, R, 0>(C, k), xv, lo);
+        hi = _mm256_fmadd_ps(halfcls_sums<K2, R, 1>(C, k), xv, hi);
+        halfcls_rows<K2, R + 1>(C, xk, lo, hi, k);
+    }
+}
+template <int K2>
+EXL3_AVX2 void band_avx2_halfcls(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, float* out /* 128 */) {
+    constexpr int W = 4 * K2, NR = (W + 7) / 8, NS = kHalfCls<K2>.ns;
+    const int ld = m.n / 16;
+    const size_t row_words = (size_t) ld * W;
+    const Avx2Consts k = avx2_consts();
+    const __m256i tail = _mm256_setr_epi32(-1, -1, -1, -1, (W % 8) > 4 ? -1 : 0, (W % 8) > 5 ? -1 : 0, (W % 8) > 6 ? -1 : 0, 0);
+    __m256 acc[8][2];
+    for (int t = 0; t < 8; ++t) acc[t][0] = acc[t][1] = _mm256_setzero_ps();
+    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
+    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
+        const char* pf = (const char*) (row + 4 * row_words);
+        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
+        const float* xk = xh + ks * 16;
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t* w = row + t * W;
+            __m256i P[NR];
+            for (int j = 0; j < NR; ++j)
+                P[j] = (j + 1) * 8 <= W ? _mm256_loadu_si256((const __m256i*) (w + 8 * j))
+                                        : _mm256_maskload_epi32((const int*) (w + 8 * j), tail);
+            __m256i C[NS];
+            halfcls_all<K2>(P, C, std::make_integer_sequence<int, NS>{});
+            __m256 lo = acc[t][0], hi = acc[t][1];
+            halfcls_rows<K2, 0>(C, xk, lo, hi, k);
+            acc[t][0] = lo;
+            acc[t][1] = hi;
+        }
+    }
+    for (int t = 0; t < 8; ++t) {
+        _mm256_storeu_ps(out + t * 16, acc[t][0]);
+        _mm256_storeu_ps(out + t * 16 + 8, acc[t][1]);
+    }
+}
+// AVX-512 half-integer rates (17 Dec 2026): a tile row's 16 windows in one register - the window words come from the
+// tile's <= 4 registers by permutex2var over the register pairs (a mask blend when a row reads both pairs), then the
+// funnel shift by the per-lane counts, the mul1 byte sum and one FMA a row.  Lane for lane band_avx2_halfc's operations
+// in its order (that kernel's lo / hi halves are lanes 0-7 / 8-15 here): the same bits.  Checked under Intel SDE
+// (sde64 -icl / -spr) against the AVX2 kernels for K2 3..15 (this box is Zen 3, no AVX-512).
+template <int K2>
+struct HalfZ {
+    alignas(64) int32_t ix0[16][16] = {}, ix1[16][16] = {}, sr[16][16] = {}, sl[16][16] = {};
+    uint16_t hi0[16] = {}, hi1[16] = {};
+};
+template <int K2>
+constexpr HalfZ<K2> make_halfz() {
+    HalfZ<K2> z{};
+    constexpr auto& T = kHalfC<K2>;
+    for (int r = 0; r < 16; ++r)
+        for (int c = 0; c < 16; ++c) {
+            z.ix0[r][c] = T.i0[r][c] & 31;
+            z.ix1[r][c] = T.i1[r][c] & 31;
+            if (T.i0[r][c] >= 32) z.hi0[r] = (uint16_t) (z.hi0[r] | (1u << c));
+            if (T.i1[r][c] >= 32) z.hi1[r] = (uint16_t) (z.hi1[r] | (1u << c));
+            z.sr[r][c] = T.sr[r][c];
+            z.sl[r][c] = 32 - T.sr[r][c];   // 32 clears the lane (variable shifts > 31 give 0)
+        }
+    return z;
+}
+template <int K2>
+inline constexpr HalfZ<K2> kHalfZ = make_halfz<K2>();
+
+template <int K2>
+EXL3_AVX512 void band_avx512_half(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, float* out /* 128 */) {
+    constexpr int W = 4 * K2;
+    constexpr auto& Z = kHalfZ<K2>;
+    constexpr auto ld_mask = [](int n) -> __mmask16 {
+        return n >= 16 ? (__mmask16) 0xffffu : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1u);
+    };
+    constexpr __mmask16 m0 = ld_mask(W), m1 = ld_mask(W - 16), m2 = ld_mask(W - 32), m3 = ld_mask(W - 48);
+    const int ld = m.n / 16;
+    const size_t row_words = (size_t) ld * W;
+    const __m512i mult = _mm512_set1_epi32((int) kMul1);
+    const __m512i ones8 = _mm512_set1_epi8(1), ones16 = _mm512_set1_epi16(1);
+    const __m512i low16 = _mm512_set1_epi32(0xffff);
+    __m512 acc[8];
+    for (int t = 0; t < 8; ++t) acc[t] = _mm512_setzero_ps();
+    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
+    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
+        const char* pf = (const char*) (row + 4 * row_words);
+        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
+        const float* xk = xh + ks * 16;
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t* w = row + t * W;
+            const __m512i p0 = _mm512_maskz_loadu_epi32(m0, w);
+            const __m512i p1 = m1 ? _mm512_maskz_loadu_epi32(m1, w + 16) : _mm512_setzero_si512();
+            const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
+            const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
+            __m512 a = acc[t];
+#pragma GCC unroll 16
+            for (int r = 0; r < 16; ++r) {
+                const __m512i i0 = _mm512_load_si512((const void*) Z.ix0[r]), i1 = _mm512_load_si512((const void*) Z.ix1[r]);
+                __m512i wa = _mm512_permutex2var_epi32(p0, i0, p1), wb = _mm512_permutex2var_epi32(p0, i1, p1);
+                if constexpr (W > 32) {
+                    if (Z.hi0[r]) wa = _mm512_mask_blend_epi32((__mmask16) Z.hi0[r], wa, _mm512_permutex2var_epi32(p2, i0, p3));
+                    if (Z.hi1[r]) wb = _mm512_mask_blend_epi32((__mmask16) Z.hi1[r], wb, _mm512_permutex2var_epi32(p2, i1, p3));
+                }
+                const __m512i st = _mm512_and_si512(
+                    _mm512_or_si512(_mm512_srlv_epi32(wb, _mm512_load_si512((const void*) Z.sr[r])),
+                                    _mm512_sllv_epi32(wa, _mm512_load_si512((const void*) Z.sl[r]))),
+                    low16);
+                const __m512i bs = _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mult), ones8), ones16);
+                a = _mm512_fmadd_ps(_mm512_cvtepi32_ps(bs), _mm512_set1_ps(xk[r]), a);
+            }
+            acc[t] = a;
+        }
+    }
+    for (int t = 0; t < 8; ++t) _mm512_storeu_ps(out + t * 16, acc[t]);
+}
+bool band_avx512_half_k2(const Exl3Part& m, int K2, const float* xh, int tc0, int ks0, int ks1, float* out) {
+    switch (K2) {
+        case 3: band_avx512_half<3>(m, xh, tc0, ks0, ks1, out); return true;
+        case 5: band_avx512_half<5>(m, xh, tc0, ks0, ks1, out); return true;
+        case 7: band_avx512_half<7>(m, xh, tc0, ks0, ks1, out); return true;
+        case 9: band_avx512_half<9>(m, xh, tc0, ks0, ks1, out); return true;
+        case 11: band_avx512_half<11>(m, xh, tc0, ks0, ks1, out); return true;
+        case 13: band_avx512_half<13>(m, xh, tc0, ks0, ks1, out); return true;
+        case 15: band_avx512_half<15>(m, xh, tc0, ks0, ks1, out); return true;
+        default: return false;
+    }
+}
 bool band_avx2_half_k2(const Exl3Part& m, int K2, const float* xh, int tc0, int ks0, int ks1, float* out) {
+    static const bool table = std::getenv("STRATA_EXL3_CPU_HALF_TABLE") && std::getenv("STRATA_EXL3_CPU_HALF_TABLE")[0] == '1';
+    if (!table) switch (K2) {
+        case 3: band_avx2_halfc<3>(m, xh, tc0, ks0, ks1, out); return true;
+        case 5: band_avx2_halfcls<5>(m, xh, tc0, ks0, ks1, out); return true;
+        case 7: band_avx2_halfcls<7>(m, xh, tc0, ks0, ks1, out); return true;
+        case 9: band_avx2_halfcls<9>(m, xh, tc0, ks0, ks1, out); return true;
+        case 11: band_avx2_halfcls<11>(m, xh, tc0, ks0, ks1, out); return true;
+        case 13: band_avx2_halfcls<13>(m, xh, tc0, ks0, ks1, out); return true;
+        case 15: band_avx2_halfcls<15>(m, xh, tc0, ks0, ks1, out); return true;
+        default: return false;
+    }
     switch (K2) {
         case 3: band_avx2_half<3>(m, xh, tc0, ks0, ks1, out); return true;
         case 5: band_avx2_half<5>(m, xh, tc0, ks0, ks1, out); return true;
@@ -1268,6 +1688,7 @@ void band_acc_tier(int tier, const Exl3Part& m, const float* xh, int c0, int ks0
     if (m.K2 > 0 && (m.K2 & 1)) {   // a half-integer rate (xolotl S4c)
 #if defined(EXL3_X86)
         static const bool gen = std::getenv("STRATA_EXL3_CPU_GENERIC") && std::getenv("STRATA_EXL3_CPU_GENERIC")[0] == '1';
+        if (tier == 2 && !gen && band_avx512_half_k2(m, m.K2, xh, tc0, ks0, ks1, acc)) return;
         if (tier >= 1 && !gen && band_avx2_half_k2(m, m.K2, xh, tc0, ks0, ks1, acc)) return;
 #endif
         band_generic(m, m.K2, xh, tc0, ks0, ks1, acc);
