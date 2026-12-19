@@ -88,6 +88,6 @@
     "reference_dir": "/root/models/dsv41-1017-inference",
     "threads": 8,
     "gpu": false,
-    "weights": "/root/models/unsloth-1214-UD-IQ1_M/mmproj-BF16.gguf"
+    "weights": "/root/models/V41-1214-src/mmproj-BF16.gguf"
   }
 }
