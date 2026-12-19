@@ -115,9 +115,29 @@ __device__ __forceinline__ uint32_t h2u(__half a, __half b) {
 // a2/a3 + b1 = k 8-15, the PTX fragment layouts of the two shapes line up), the same products accumulated in two steps.
 __device__ __forceinline__ void mma_16816(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-    // llm-server fork: sm_70 (the V100 pass of an "86;70" build) has no m16n8k8 / m16n8k16 f16 MMA and never runs this
-    (void) d; (void) a; (void) b0; (void) b1;
-    __trap();
+    // llm-server fork: sm_70 (the V100 as --remote-device) has no m16n8k8 / m16n8k16 f16 MMA.  The same product from
+    // the PTX fragment layouts with warp shuffles (fp32 FMAs, the whole warp converged as for mma.sync):
+    // lane = 4 g + t; A a0 (g, 2t..), a1 (g+8, 2t..), a2 (g, 2t+8..), a3 (g+8, 2t+8..); B b0 (k 2t.., col g), b1 (k 2t+8..,
+    // col g); D d0/d1 (g, 2t / 2t+1), d2/d3 (g+8, 2t / 2t+1).
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    float s00 = 0.f, s01 = 0.f, s10 = 0.f, s11 = 0.f;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int la = 4 * g + q, lb0 = 4 * (2 * t) + q, lb1 = 4 * (2 * t + 1) + q;
+        uint32_t A0 = __shfl_sync(0xffffffffu, a[0], la), A1 = __shfl_sync(0xffffffffu, a[1], la);
+        uint32_t A2 = __shfl_sync(0xffffffffu, a[2], la), A3 = __shfl_sync(0xffffffffu, a[3], la);
+        uint32_t P0 = __shfl_sync(0xffffffffu, b0, lb0), P1 = __shfl_sync(0xffffffffu, b1, lb0);
+        uint32_t Q0 = __shfl_sync(0xffffffffu, b0, lb1), Q1 = __shfl_sync(0xffffffffu, b1, lb1);
+        const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&A0)), a1 = __half22float2(*reinterpret_cast<const __half2*>(&A1));
+        const float2 a2 = __half22float2(*reinterpret_cast<const __half2*>(&A2)), a3 = __half22float2(*reinterpret_cast<const __half2*>(&A3));
+        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&P0)), p1 = __half22float2(*reinterpret_cast<const __half2*>(&P1));
+        const float2 q0 = __half22float2(*reinterpret_cast<const __half2*>(&Q0)), q1 = __half22float2(*reinterpret_cast<const __half2*>(&Q1));
+        s00 += a0.x * p0.x + a0.y * p0.y + a2.x * p1.x + a2.y * p1.y;
+        s01 += a0.x * q0.x + a0.y * q0.y + a2.x * q1.x + a2.y * q1.y;
+        s10 += a1.x * p0.x + a1.y * p0.y + a3.x * p1.x + a3.y * p1.y;
+        s11 += a1.x * q0.x + a1.y * q0.y + a3.x * q1.x + a3.y * q1.y;
+    }
+    d[0] += s00; d[1] += s01; d[2] += s10; d[3] += s11;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])

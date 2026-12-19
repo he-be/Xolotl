@@ -1329,6 +1329,7 @@ struct RemoteTier {
     float* x3_scr = nullptr;             ///< S4d: exl3::expert_grouped scratch, kX3Win entries (made on first need)
     void* x3_coop = nullptr;             ///< STRATA_EXL3_COOP: exl3::expert_coop scratch on this card, kX3Win entries
     bool x3_coop_tried = false;
+    int x3_cc = -1;   // llm-server fork: the remote card's compute capability (10 major + minor)
     static constexpr int kX3Coop = 64;   ///< STRATA_EXL3_COOP: entries per coop launch (bigger windows: expert_grouped)
     static constexpr int kX3Win = 1024;  ///< S4d: entries per EXL3 launch (the kernel's scratch is per entry: ~87 KiB each)
     float* h_xs = nullptr;               ///< pinned: one block's input rows, only the tokens with remote entries (kRB x H)
@@ -1778,6 +1779,17 @@ bool remote_compute(Ds41MoeImpl& im, RemoteTier& r) {
                     return false;
                 }
 #ifdef STRATA_EXL3_COOP
+                if (!r.x3_coop_tried && r.x3_cc < 0) {   // llm-server fork: the coop kernels are not built for sm_70
+                    int mj = 0, mn = 0, dv = 0;
+                    cudaGetDevice(&dv);
+                    cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dv);
+                    cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dv);
+                    r.x3_cc = 10 * mj + mn;
+                    if (r.x3_cc < 75) {
+                        r.x3_coop_tried = true;
+                        std::fprintf(stderr, "ds41_moe: remote: sm_%d card - EXL3 experts on expert_grouped (shuffle MMA), no coop\n", r.x3_cc);
+                    }
+                }
                 if (x3_coop_env() && !r.x3_coop_tried) {   // its own scratch (persistent counters), zeroed once
                     r.x3_coop_tried = true;
                     const size_t cb = strata::kernels::exl3::expert_coop_scratch_bytes(RemoteTier::kX3Coop, (int) H, (int) im.g.n_ff);

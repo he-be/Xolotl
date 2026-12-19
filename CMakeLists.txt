@@ -680,6 +680,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(test_ds41_exl3_coop EXCLUDE_FROM_ALL tools/v41/engine/test_ds41_exl3_coop.cu)
     target_include_directories(test_ds41_exl3_coop PRIVATE include)
     target_link_libraries(test_ds41_exl3_coop PRIVATE strata_kernels)
+    # llm-server fork: exl3::expert_grouped on a second card (V100 shuffle MMA) vs the first (tensor cores)
+    add_executable(test_ds41_exl3_cross EXCLUDE_FROM_ALL tools/v41/engine/test_ds41_exl3_cross.cu)
+    target_include_directories(test_ds41_exl3_cross PRIVATE include)
+    target_link_libraries(test_ds41_exl3_cross PRIVATE strata_kernels)
   endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
