@@ -2258,12 +2258,19 @@ bool remote_build(Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>
         // start the card's share after them - the hottest experts then stay with the faster main card (default 0)
         static const int64_t skip = std::getenv("STRATA_DS41_REMOTE_SKIP") ? std::atoll(std::getenv("STRATA_DS41_REMOTE_SKIP")) : 0;
         int64_t seen_n = 0;
+        // llm-server fork, STRATA_REMOTE_EXL3: "last" = the card takes the native / XQ experts of the ranking first and
+        // EXL3 ones only into the room left; "0" = no EXL3 expert on the card.  A sm_70 card computes trellis experts
+        // ~3x slower than a sm_86 one (no tensor-core MMA: the shuffle path of exl3_gemv) but native classes at full speed.
+        static const char* rx3 = std::getenv("STRATA_REMOTE_EXL3");
+        const int x3_mode = !rx3 || !*rx3 ? 0 : (rx3[0] == '0' ? 2 : (std::strcmp(rx3, "last") == 0 ? 1 : 0));
+        for (int pass = 0; pass < (x3_mode == 1 ? 2 : 1); ++pass)
         for (const auto& le : ranked) {
             if (le.first < 0 || le.first >= NL || le.second < 0 || le.second >= NX || !im.g.routed(le.first)) continue;
             const size_t at = (size_t) (le.first * NX + le.second);
             if (head[at] || r.off[at] >= 0) continue;
-            if (!remote_head && seen_n++ < skip) continue;
+            if (pass == 0 && !remote_head && seen_n++ < skip) continue;
             const int c = im.g.cls(le.first, le.second);
+            if (x3_mode && im.g.exl3_class(c) && (x3_mode == 2 || pass == 0)) continue;
             const size_t b = (size_t) r.stride[(size_t) c] + (grp_seen[(size_t) (le.first * NCL + c)] ? 0 : 4096);
             if (used + b > r.cap) continue;   // a smaller class may still fit
             grp_seen[(size_t) (le.first * NCL + c)] = 1;
