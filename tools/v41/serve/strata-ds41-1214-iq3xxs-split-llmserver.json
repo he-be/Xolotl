@@ -8,7 +8,7 @@
     "--experts",
     "gpu",
     "--engram",
-    "/mnt/engram/unsloth-1214-UD-IQ3_XXS-engram/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00007-of-00007.gguf",
+    "/mnt/engram/V41-1214-Engram-IQ4NL/engram-L1-iq4nl.gguf:/mnt/engram/V41-1214-Engram-IQ4NL/engram-L14-iq4nl.gguf",
     "--rank",
     "/root/models/V41-XQ-1017-v4/rank-1017-v4.bin",
     "--ctx",
