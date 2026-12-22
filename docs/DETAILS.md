@@ -583,8 +583,8 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   retain model state, while a new request always starts its own grammar. Builds without this option retain their
   previous capability and reject GBNF requests. This build option does not change model or sampling defaults.
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
-  must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
-  work and remote ones are refused. Engines without native grammar use schema prompting followed by server validation,
+  must accept only JSON objects at its root (`"type":"object"`, `"type":["object"]`, or `anyOf`/`oneOf` of object schemas).
+  Only local `#` references work. Engines without native grammar use schema prompting followed by server validation,
   with one generation per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
   without it the answer is only checked to be one JSON object. Malformed output returns **502** with
   `error.code: structured_output_failed`, an invalid schema **400**. JSON formats combined with tools or MCP are refused.
@@ -987,11 +987,16 @@ endpoints are refused with an error that says so.
 | `input` as a string or items | `message` items (`user`, `assistant`, `system`, `developer`; text and images), `reasoning`, `function_call`, `function_call_output`, `custom_tool_call(_output)` |
 | `instructions` | The system message (with leading `developer` messages) |
 | `tools` | `function`, `namespace` and `custom` tools. Hosted tools (`web_search`, `file_search`, ...) are left out because the model cannot run them |
-| `tool_choice` | `"none"` hides the tools; anything else lets the model choose (it cannot be forced) |
+| `tool_choice` | `"auto"` (default) lets the model decide. `"none"` hides the tools. `"required"` starts a call to one of the available tools. You can also name a tool. |
 | `reasoning.effort` | `none`/`minimal`, `low`, `medium`, `high`/`xhigh`; without it the config's `reasoning_effort`, else the model's default |
 | `max_output_tokens` | The output cap, thinking included. Running out ends the response `incomplete`. `0` and `-1` (or leaving it out) mean no cap, as for `max_tokens`; anything below `-1` is a 400 |
 | `text.format` | `json_schema` and `json_object` use the JSON formats above (checked, not constrained) |
 | `client_metadata["x-codex-turn-metadata"]` thread-title request | Opt-in `"codex_thread_titles": true`: answered without the engine as `{"title": "<the user's line, cut to 36 characters>"}` so the conversation keeps the prompt cache |
+
+To pick a specific tool, set `tool_choice` to `{"type":"function","name":"lookup"}` or `{"type":"custom","name":"edit"}`.
+For a function in a namespace, include the namespace, as in `{"type":"function","namespace":"files","name":"lookup"}`.
+The server starts the call and the model supplies the arguments. The server falls back to `"auto"` if it does not recognize
+the choice, the named tool is unavailable, or you set `"required"` without any available tools.
 
 The final event (`response.completed` or `response.incomplete`) and a non-streaming reply carry the same top-level `timings` object as
 `/v1/chat/completions`.
@@ -1177,6 +1182,7 @@ them on your own card.
 | Switch | Applies to | What it does | Verdict |
 | --- | --- | --- | --- |
 | `STRATA_ADAPT_OVERLAP=1` | One GPU, the whole arena in RAM, no `--adapt-async`, `--pipeline-windows`, `STRATA_ADAPT_LAG`, `STRATA_ADAPT_NOWAIT`, `STRATA_DMA_BATCH`; never on a layer split | The adaptive tier's copies land while the next window runs, with the same tokens. The startup log names the state and why it cannot run. | Gains on RTX A4000 and Tesla P100 (+4 to +8%), loses on an RTX 5070 under Windows and an RTX 5090 Laptop. Opt-in on every backend. With the per-card defaults set `STRATA_ADAPT_LAG=1 STRATA_ADAPT_NOWAIT=0` beside it. |
+| `XOLOTL_EXPERT_OVERLAP=1` | Strata decode verify windows, one GPU, serial (no layer split, peer/helper GPU, EXL3, `--adapt-async`, `--pipeline-windows`, `--batch`), with a device residency table. `XOLOTL_EXPERT_COPY_FRAC` (default 0.35): share of a layer's experts that must be resident; `XOLOTL_EXPERT_COPY_MIN` (default 8): ceiling on missed experts per layer-window. | A missed expert is DMA'd from pinned RAM into the same layer's least-used resident slot (never a slot this window routes) on the copy stream as soon as the router ids are known, and computed on the GPU with the hits after flag C; the CPU pool no longer computes it. Evicts/admits are same-layer and mirrored into the device residency table before the next window; the adaptive tier's in-flight swaps disable promotion. Default off: no flag C wait, no extra callback, byte-identical to before. Startup log says ON/off. | Pending GPU measurement (QFN config, greedy md5 + decode tok/s); see `reports/ovl-strata-1220.md`. |
 | `STRATA_ADAPT_LAG=2` | CUDA | The window takes the adaptive tier's swaps once they are two windows old. | Gains on a Tesla P100; on by default on sm_86 and sm_60. |
 | `STRATA_STAGE_PIN=1` | GGUF read in place | Page-locks the stage buffers the cache fill copies from. Unset, it stays off: with it on, IQ3_S decode was corrupted after a 4096-token prompt in an earlier release gate. | Keep off until that is fixed. |
 | `STRATA_PCIE_BALANCE=1` | CUDA, one GPU, no `--batch`, no `--pcie-frac` | Each verify layer reads over PCIe the number of its missed experts that balances the two sides. | Helps an RTX A4000 arena (+5.6%), hurts others slightly. |

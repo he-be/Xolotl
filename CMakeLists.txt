@@ -3322,6 +3322,10 @@ if(STRATA_DENSE AND TARGET ggml-cuda AND TARGET strata_kernels)
   add_executable(xolotl-glimmer src/program/glimmer_main.cpp)
   target_include_directories(xolotl-glimmer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(xolotl-glimmer PRIVATE strata_kernels ggml ggml-cuda ggml-cpu ggml-base ${_strata_gpu_runtime_target})
+  if(TARGET ds41_exl3_dense)   # EXL3 projections (XQ/EXL3 builds): DS4.1's dense-EXL3 GGML_OP_CUSTOM node
+    target_link_libraries(xolotl-glimmer PRIVATE ds41_exl3_dense)
+    target_compile_definitions(xolotl-glimmer PRIVATE GLIMMER_HAVE_X3)
+  endif()
 endif()
 
 # Inkling-2-Mini (thinkingmachines, 26B-A3B looped MoE) behind the serve protocol: the Inkling 2 graph (llama.cpp PR
@@ -3343,4 +3347,28 @@ if(CMAKE_CUDA_COMPILER_LOADED)
   # EXL3 GPU kernels (src/kernels/cuda/exl3_gemv.cu) vs the host oracle on the same dumps: exl3_gemv_check <dump dir>
   add_executable(exl3_gemv_check EXCLUDE_FROM_ALL src/core/exl3_gemv_check.cu src/kernels/cuda/exl3_gemv.cu src/core/exl3_ref.cpp)
   target_include_directories(exl3_gemv_check PRIVATE include)
+endif()
+
+# ---- Xolotl-Ada (src/ada): Mistral 5 Nano and DeepSeek V4.1 from .xolotl packs ----
+# A CMake project of its own (its target names meet ours), configured and built by one target here on request:
+#   cmake --build build --target xolotl-ada      -> src/ada/bin/xolotl-ada
+# RTX 40 series main card (sm_89); XOLOTL_ADA_PEER_AMPERE adds the kernels an RTX 30 card needs to hold experts.
+option(XOLOTL_ADA_PEER_AMPERE "xolotl-ada: RTX 30 cards (sm_86, sm_80) as second cards" ON)
+if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+  include(ExternalProject)
+  ExternalProject_Add(xolotl-ada EXCLUDE_FROM_ALL ON
+    SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ada BINARY_DIR ${CMAKE_BINARY_DIR}/ada PREFIX ${CMAKE_BINARY_DIR}/ada-ep
+    CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}
+               -DPEER_AMPERE=${XOLOTL_ADA_PEER_AMPERE}
+    BUILD_ALWAYS ON INSTALL_COMMAND "" USES_TERMINAL_BUILD ON)
+endif()
+
+# ---- xolotl-mistral-hf (src/mistral5_hf): Mistral 5 from Mistral's own safetensors (Nano, Flash-422B), RTX 30 cards as the main
+# card, and the calibration / logits dumps; xolotl-mistral-fast is its .strata pack runtime.  NVIDIA CUDA only.
+option(XOLOTL_BUILD_MISTRAL_HF "Build xolotl-mistral-hf / xolotl-mistral-fast (CUDA)" OFF)
+if(XOLOTL_BUILD_MISTRAL_HF)
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+    message(FATAL_ERROR "XOLOTL_BUILD_MISTRAL_HF needs native NVIDIA CUDA: -DSTRATA_ENABLE_CUDA=ON with HIP off")
+  endif()
+  add_subdirectory(src/mistral5_hf)
 endif()

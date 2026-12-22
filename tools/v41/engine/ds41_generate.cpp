@@ -42,6 +42,7 @@
 // Load the real model only through tools/ds4/memguard.sh (RAM cap + the shared GPU lock).
 #include "ds41_conversation.hpp"
 #include "ds41_cuda_policy.hpp"
+#include "ds41_attn_dispatch.hpp"
 #include "ds41_dense.hpp"
 #include "ds41_exec.hpp"
 #include "ds41_moe.hpp"
@@ -1361,7 +1362,7 @@ int main(int argc, char ** argv) {
     double fd_dense = 0, fd_tier = 0, fd_logits = 0;   // prompt wall split (printed with the prompt line)
     std::vector<int> mids;
     std::vector<float> mw;
-    auto pass_m = [&](const int * toks, int m, int pos) -> bool {
+    auto pass_m = [&](const int * toks, int m, int pos, bool prefill) -> bool {
         Ds41SplitCall split_call(Ds41SplitIO::kPassM, m, pos, toks, m);   // STRATA_SPLIT_RECORD
         mids.resize((size_t) m * top_k);
         mw.resize((size_t) m * top_k);
@@ -1373,7 +1374,7 @@ int main(int argc, char ** argv) {
             Ds41MoeTier & tr = ds41_tier_for(pipe, l);
             float * rdev = (!mc.cpu_only && !std::getenv("STRATA_DEC_HOSTSUM")) ? d.routed_dev() : nullptr;
             const float * fn = nullptr;
-            if (!d.attn_router(l, mids.data(), mw.data(), &fn)) { ferr = d.last_error(); return false; }
+            if (!d.attn_router(l, mids.data(), mw.data(), &fn, nullptr, prefill)) { ferr = d.last_error(); return false; }
             const double t1 = now_ms();
             fd_dense += t1 - t0;
             t0 = t1;
@@ -1415,7 +1416,10 @@ int main(int argc, char ** argv) {
     double pv_ms[4] = {0, 0, 0, 0};   // pass_v split: dense (begin/attn_router/finish), tier, taps (read_state), logits
     double pv_st[2][2] = {};          // a layer split (INSTRUMENT): [dense, tier][first part, later parts] of pv_ms
     long pv_n = 0, pv_tok = 0;
-    auto pass_v = [&](const int * toks, int m, int pos) -> bool {
+    // prefill (no default): true only for prompt rows. Verify passes (DSpark, prompt lookup) pass kVerifyPass, so the
+    // opt-in fused prompt attention (STRATA_ATTN_FUSED_MIN_ROWS) can never run on them - ds41_attn::eligible needs it.
+    constexpr bool kPromptPass = true, kVerifyPass = false;
+    auto pass_v = [&](const int * toks, int m, int pos, bool prefill) -> bool {
         Ds41SplitCall split_call(Ds41SplitIO::kPassV, m, pos, toks, m);   // STRATA_SPLIT_RECORD
         // D3 (the batched per-class verify tier) is the default: correct (bias-off verify-vs-prefill gate, near-ties
         // only) and faster (verify 167.6 -> ~100 ms/pass).  STRATA_TIER_BATCH=0 = the per-token run_to_dev path.
@@ -1507,7 +1511,7 @@ int main(int argc, char ** argv) {
                 }
             }
             const float * fn = nullptr;
-            if (!d.attn_router(l, mids.data(), mw.data(), &fn)) { ferr = d.last_error(); return false; }
+            if (!d.attn_router(l, mids.data(), mw.data(), &fn, nullptr, prefill)) { ferr = d.last_error(); return false; }
             lap(0, l);
             if (d3_src_la2 && rdev && !no_tier_batch && d3_spec > 0 && m <= Ds41MoeTier::kMaxMulti && l + 2 < stage_end) {
                 if (const int * la2 = d.lookahead2_ids()) {
@@ -2387,7 +2391,7 @@ int main(int argc, char ** argv) {
                         cur_st = st;
                     }
                     const float * fn = nullptr;
-                    if (!cur_dense->attn_router(l, cids.data(), cw.data(), &fn)) { ferr = cur_dense->last_error(); return false; }
+                    if (!cur_dense->attn_router(l, cids.data(), cw.data(), &fn, nullptr, true)) { ferr = cur_dense->last_error(); return false; }
                     if (dump_dir) {
                         char nb[64];
                         std::snprintf(nb, sizeof(nb), "L%02d_fn.f32", l);
@@ -2990,10 +2994,10 @@ int main(int argc, char ** argv) {
                         break;
                     }
                     case Ds41SplitIO::kStep: ok = step(v[0], v[1]); ++calls[1]; break;
-                    case Ds41SplitIO::kPassM: ok = pass_m(v + 2, v[0], v[1]); ++calls[2]; break;
+                    case Ds41SplitIO::kPassM: ok = pass_m(v + 2, v[0], v[1], kPromptPass); ++calls[2]; break;
                     case Ds41SplitIO::kPassV: {
                         const double d0 = pv_st[0][P], t0 = pv_st[1][P];
-                        ok = pass_v(v + 2, v[0], v[1]);
+                        ok = pass_v(v + 2, v[0], v[1], kVerifyPass);
                         ++calls[3];
                         if (io.net_front && io.v_sent_at > 0) { io.v_post += Ds41SplitIO::now_ms() - io.v_sent_at; io.v_sent_at = 0; }
                         if (pass_log)   // STRATA_SPLIT_REPLAY_PASSES=1: every verify pass's dense / tier
@@ -3205,6 +3209,7 @@ int main(int argc, char ** argv) {
             RouteCls cls;
             Q36Grammar grammar;
             std::vector<PrefixPending> prefix_pending;
+            ds41_attn::Stats attention_stats;
         };
         std::vector<Conv> cv((size_t) NS);
         std::vector<BSlot> bs((size_t) NS);
@@ -3385,6 +3390,12 @@ int main(int argc, char ** argv) {
                 }
             }
             cv[(size_t) b].used = now_ms();
+            if (ds41_attn::Stats::enabled()) sl.attention_stats.print();
+        };
+        auto flush_slot_attention = [&] {
+            if (ds41_attn::Stats::enabled())
+                for (const auto & slot : bs)
+                    if (slot.active) slot.attention_stats.print();
         };
         // one batch window: every decoding slot of one routing class + rows of the prompt being read (`mx`); the rows
         // of each slot through the dense half: the core's begin_rows when several slots share it, else the old step /
@@ -3426,6 +3437,11 @@ int main(int argc, char ** argv) {
                 wwant.clear();
                 for (int i = 0; i < A; ++i) wwant.push_back(i);
                 if (read_ends) wwant.push_back(n - 1);
+                std::vector<ds41_attn::Stats *> shared_attention;
+                if (ds41_attn::Stats::enabled())
+                    for (int b : pl.dec) shared_attention.push_back(&bs[(size_t) b].attention_stats);
+                ds41_attn::StatsScope attention_scope(R > 0 && ds41_attn::stats_active ?
+                    ds41_attn::stats_active->request : nullptr, &shared_attention);
                 if (!rows_step.run(wrows.data(), n, wwant.data(), (int) wwant.size(), rdev1, wlog2, ferr)) ok = false;
                 for (size_t k = 0; ok && k < wwant.size(); ++k)
                     std::copy_n(wlog2.data() + k * (size_t) nv, nv, wlog.data() + (size_t) wwant[k] * nv);
@@ -3443,7 +3459,9 @@ int main(int argc, char ** argv) {
                     } else {
                         engram_tail(p0, mx->ids, mx->rid, mx->nrid);
                     }
-                    if (!(m == 1 ? step(wtok[(size_t) i0], p0) : pass_m(wtok.data() + i0, m, p0))) { ok = false; break; }
+                    ds41_attn::StatsScope attention_scope(i0 < A ? &bs[(size_t) s].attention_stats :
+                        ds41_attn::stats_active ? ds41_attn::stats_active->request : nullptr);
+                    if (!(m == 1 ? step(wtok[(size_t) i0], p0) : pass_m(wtok.data() + i0, m, p0, i0 >= A))) { ok = false; break; }
                     const bool want = i0 < A || (read_ends && i1 == n);
                     if (want && !dense.logits(m - 1, 1, wlog.data() + (size_t) (i1 - 1) * nv)) { ferr = dense.last_error(); ok = false; }
                     i0 = i1;
@@ -3540,7 +3558,10 @@ int main(int argc, char ** argv) {
         for (;;) {
             if (NS > 0 && any_active()) {   // slots decoding: a window whenever no line is waiting
                 if (!try_line(line)) {
-                    if (!run_window(nullptr)) { std::fflush(stdout); std::fflush(stderr); std::_Exit(1); }
+                    if (!run_window(nullptr)) {
+                        flush_slot_attention();
+                        std::fflush(stdout); std::fflush(stderr); std::_Exit(1);
+                    }
                     continue;
                 }
             } else if (!next_line(line)) {
@@ -3762,6 +3783,8 @@ int main(int argc, char ** argv) {
             // holds one strata-vision record per image, in prompt order; the engine lands them on the image_token runs).
             const bool geni = line.rfind("GENI ", 0) == 0;
             if (!geni && line.rfind("GEN ", 0) != 0) { std::printf("ERR unsupported command\n"); std::fflush(stdout); continue; }
+            ds41_attn::RequestStats attention;
+            ds41_attn::StatsScope attention_scope(&attention.stats);
             std::istringstream ss(line);
             std::string w, csv, emb_file;
             int max_new = 0, tk = 0;
@@ -4652,7 +4675,7 @@ int main(int argc, char ** argv) {
                         const double ts0 = now_ms();
                         if (!step(ids[(size_t) (reused + i)], reused + i)) return false;
                         fd_dense += now_ms() - ts0;
-                    } else if (!pass_m(ids.data() + reused + i, m, reused + i)) return false;
+                    } else if (!pass_m(ids.data() + reused + i, m, reused + i, true)) return false;
                     if (!capture_tail(delta, i, m, 0)) return false;   // this pass's rows, before the next pass replaces them
                     const int before = i;
                     i += m;
@@ -4800,7 +4823,11 @@ int main(int argc, char ** argv) {
                 while (mx.left > 0) {
                     take_slot_lines(nullptr);   // BSTOPs now; a short read gives way to nobody (BYIELD not taken)
                     const int before = dh - mx.left;
-                    if (!run_window(&mx)) { std::fflush(stdout); std::fflush(stderr); std::_Exit(1); }
+                    if (!run_window(&mx)) {
+                        if (ds41_attn::Stats::enabled()) attention.stats.print();
+                        flush_slot_attention();
+                        std::fflush(stdout); std::fflush(stderr); std::_Exit(1);
+                    }
                     if (!bind(gslot)) return false;
                     const int done = dh - mx.left;
                     if (done / 64 != before / 64 && mx.left > 0) pp(done);
@@ -5062,7 +5089,7 @@ int main(int argc, char ** argv) {
                 for (int i0 = total - sp_tail; ok && bcap == 0 && i0 < total; i0 += 16) {
                         if (stop_prefill()) { ok = false; break; }
                     const int m = std::min(16, total - i0);
-                    if (!pass_v(ids.data() + i0, m, i0)) { ok = false; break; }
+                    if (!pass_v(ids.data() + i0, m, i0, kPromptPass)) { ok = false; break; }
                     spos.resize((size_t) m);
                     for (int t = 0; t < m; ++t) spos[(size_t) t] = i0 + t;
                     const bool last = i0 + m == total;
@@ -5365,7 +5392,7 @@ int main(int argc, char ** argv) {
                     for (int i = 0; i < k; ++i) vt.push_back(dr[i]);
                     const int r0 = refeed ? 1 : 0, p0 = refeed ? P : P + 1;
                     const double tq0 = now_ms();
-                    if (!pass_v(vt.data(), (int) vt.size(), p0)) { finish = "error"; break; }
+                    if (!pass_v(vt.data(), (int) vt.size(), p0, kVerifyPass)) { finish = "error"; break; }
                     const double tq1 = now_ms();
                     int acc = 0, tn = -1;
                     Q36Grammar trial = grammar;
@@ -5639,6 +5666,8 @@ int main(int argc, char ** argv) {
                     sl.grammar = grammar;
                     sl.cls = RouteCls{ a.route_bias, a.route_bias_file, cur_rprot, cur_rpool };
                     sl.prefix_pending = std::move(request_prefix_pending);
+                    sl.attention_stats = std::move(attention.stats);
+                    attention.deferred = true;
                     std::fprintf(stderr, "strata batch: slot %d decodes on from %d tokens (%d reused; route bias %.2f/%.2f)\n",
                                  admit, total, reused, a.route_bias, a.route_bias_file);
                 }
@@ -5681,7 +5710,11 @@ int main(int argc, char ** argv) {
         // on it until the client closes the pipe - leave without the static destructors
         std::fflush(stdout);
         std::fflush(stderr);
+        flush_slot_attention();
         g_imat.save();   // STRATA_IMATRIX_OUT (static destructors do not run past _Exit)
+#if defined(DS41_HAVE_DSPARK)
+        if (dsp) dsp->save_counts();   // STRATA_DSPARK_COUNT (the destructor does not run past _Exit either)
+#endif
         std::_Exit(0);
     }
 
@@ -5726,6 +5759,8 @@ int main(int argc, char ** argv) {
     // STRATA_PROFILE_DECODE does the decode)
     static const bool prof_prompt = std::getenv("STRATA_PROFILE_PROMPT") != nullptr;
     if (prof_prompt) Ds41MoeTier::profiler(true);
+    ds41_attn::RequestStats attention;
+    ds41_attn::StatsScope attention_scope(&attention.stats);
     const bool ok = feed(prompt.data(), (int) prompt.size() - dm_tail - sp_tail, 0, [&](int done) {
         if (!a.quiet) std::fprintf(stderr, "\rprompt %d/%zu", done, prompt.size());
     }, a.ppl || !a.dump_logits.empty() ? &all : nullptr);
@@ -5780,7 +5815,7 @@ int main(int argc, char ** argv) {
         bias_now = false;
         apply_bias();
         const int i0 = (int) prompt.size() - sp_tail;
-        if (!pass_v(prompt.data() + i0, sp_tail, i0)) { std::fprintf(stderr, "ds41_generate: DFly2 tail: %s\n", ferr.c_str()); return 1; }
+        if (!pass_v(prompt.data() + i0, sp_tail, i0, kPromptPass)) { std::fprintf(stderr, "ds41_generate: DFly2 tail: %s\n", ferr.c_str()); return 1; }
         std::copy(vlog.end() - nv, vlog.end(), last_logits.begin());
         sp_bonus = (int) (std::max_element(last_logits.begin(), last_logits.end()) - last_logits.begin());
         if (!forced.empty()) sp_bonus = forced[0];
@@ -5797,7 +5832,7 @@ int main(int argc, char ** argv) {
         std::vector<int> spos;
         for (int i0 = (int) prompt.size() - sp_tail; i0 < (int) prompt.size(); i0 += 16) {
             const int m = std::min<int>(16, (int) prompt.size() - i0);
-            if (!pass_v(prompt.data() + i0, m, i0)) { std::fprintf(stderr, "ds41_generate: DSpark seed: %s\n", ferr.c_str()); return 1; }
+            if (!pass_v(prompt.data() + i0, m, i0, kPromptPass)) { std::fprintf(stderr, "ds41_generate: DSpark seed: %s\n", ferr.c_str()); return 1; }
             spos.resize((size_t) m);
             for (int t = 0; t < m; ++t) spos[(size_t) t] = i0 + t;
             const bool last = i0 + m == (int) prompt.size();
@@ -5962,7 +5997,7 @@ int main(int argc, char ** argv) {
             for (int i = 0; i < k; ++i) vt.push_back(sp_ids[i]);
             const int r0 = refeed ? 1 : 0, p0 = refeed ? P : P + 1;
             const double tv = now_ms();
-            if (!pass_v(vt.data(), (int) vt.size(), p0)) { std::fprintf(stderr, "ds41_generate: verify: %s\n", ferr.c_str()); return 1; }
+            if (!pass_v(vt.data(), (int) vt.size(), p0, kVerifyPass)) { std::fprintf(stderr, "ds41_generate: verify: %s\n", ferr.c_str()); return 1; }
             sp_vms += now_ms() - tv;
             // STRATA_DSPARK_DUMP=<file> (correctness tap): every verify row as {pos, m, row, refeed, nv floats} - row
             // `pos` predicts the token at pos+1, so it lines up with row `pos` of a --dump-logits prefill of the stream

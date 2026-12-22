@@ -178,14 +178,15 @@ def jsonschema_modules():
 def _only_objects(node, root, refs=()):
     """True when every value `node` accepts is a JSON object, so "return one JSON object" stays true.
 
-    `type: object`, an anyOf/oneOf whose branches all qualify (e.g. a root union of object shapes, which llama.cpp's
-    grammar path accepts and apps send), an allOf with a qualifying member, or a local `$ref` to one of these.
+    `"type": "object"` or `"type": ["object"]`, an anyOf/oneOf whose branches all qualify (e.g. a root union of object
+    shapes, which llama.cpp's grammar path accepts and apps send), an allOf with a qualifying member, or a local
+    `$ref` to one of these.
     Anything that can also be an array, string, number, boolean or null (including `type: ["object", "null"]`) is
     not, and a `$ref` cycle never qualifies.
     """
     if not isinstance(node, dict):
         return False
-    if node.get("type") == "object":
+    if node.get("type") in ("object", ["object"]):
         return True
     ref = node.get("$ref")
     if isinstance(ref, str) and ref.startswith("#") and ref not in refs:
@@ -279,9 +280,8 @@ def prepare_format(response_format, messages, with_tools=False):
 
 
 def extract_json(text: str) -> str:
-    """The first JSON object in `text`: a ```-fenced block's inside when there is one, else the text
-    from its first `{`.  Empty when there is nothing to take.  The server's json_schema logprobs
-    alignment reads the model's own JSON form with it."""
+    """Extract an object from prose or a code fence. Keep a surrounding array for validation.
+    The server's json_schema logprobs alignment reads the model's own JSON form with it."""
     s = (text or "").strip()
     if not s:
         return ""
@@ -300,6 +300,19 @@ def extract_json(text: str) -> str:
     start = s.find("{")
     if start == -1:
         return s
+    # A citation like [1] can precede the answer. An array containing the first object
+    # must reach the object check intact, or the rest of the answer is silently lost.
+    pos = s.find("[", 0, start)
+    while pos != -1:
+        try:
+            _, end = json.JSONDecoder().raw_decode(s, pos)
+        except (ValueError, RecursionError):
+            if not s[pos + 1:start].strip():  # even an unfinished [{...}, is not an object
+                return s[pos:]
+            end = pos + 1
+        if end > start:
+            return s[pos:end]
+        pos = s.find("[", end, start)
     depth = 0
     in_str = False
     esc = False

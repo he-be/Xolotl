@@ -1,0 +1,34 @@
+// include/xolotl/kernels/ablation.hpp - the runtime ablation sidecar (Xolotl's ABLQ / ABL2 / ABL3 files): on each block's mixer
+// output (site 0) and feed-forward output (site 1), y -= s Q (Q^T y) before the write into the residual streams. The
+// weights stay the release's; without a file nothing is launched.
+#pragma once
+
+#include <string>
+#include <vector>
+
+namespace xolotl::kernels {
+
+struct AblFile {
+    struct Layer {
+        int k = 0;                ///< rank (0: off)
+        float s0 = 0, s1 = 0;     ///< the sites' strengths
+        std::vector<float> q;     ///< [n_embd][k]
+    };
+    std::vector<Layer> layers;    ///< a mixer each, with the feed-forward behind it
+    std::string summary;
+};
+/// Reads FILE[:SCALE] for a model of `n_layers` mixers `n_embd` wide.
+bool read_abl(const std::string& spec, int n_layers, int n_embd, AblFile& out, std::string& err);
+
+/// A block's projection on the card.
+struct Abl {
+    const float* q = nullptr;
+    int k = 0;
+    float s0 = 0, s1 = 0;
+};
+
+/// u[r] -= s Q (Q^T (u[r] + u2[r])) for `rows` rows of n values (u2 may be null; Q [n][k], k <= 8): the ablation of a write
+/// of u + u2.
+void abl_project(float* u, const float* u2, int rows, int n, const float* q, int k, float s, void* stream);
+
+}  // namespace xolotl::kernels

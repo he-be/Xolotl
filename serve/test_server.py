@@ -1380,6 +1380,31 @@ class UnfinishedToolCall(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         json.loads(a[api, True][1])
 
+    def test_anthropic_collect_drops_only_the_cut_call(self):
+        from serve.server import anthropic_collect
+
+        def block(start, delta, field, text):
+            yield "content_block_start", {"content_block": start}
+            for char in text:
+                yield "content_block_delta", {"delta": {"type": delta, field: char}}
+            yield "content_block_stop", {}
+
+        thinking, answer, path = "想" * 256, "a" * 257, "b" * 512
+        events = [
+            ("message_start", {"message": {}}),
+            *block({"type": "thinking", "thinking": ""}, "thinking_delta", "thinking", thinking),
+            None,
+            *block({"type": "text", "text": ""}, "text_delta", "text", answer),
+            *block({"type": "tool_use", "id": "a", "input": {}}, "input_json_delta", "partial_json",
+                   json.dumps({"path": path})),
+            *block({"type": "tool_use", "id": "b", "input": {}}, "input_json_delta", "partial_json", '{"path":'),
+        ]
+        self.assertEqual(anthropic_collect(events)["content"], [
+            {"type": "thinking", "thinking": thinking},
+            {"type": "text", "text": answer},
+            {"type": "tool_use", "id": "a", "input": {"path": path}},
+        ])
+
     def test_collect_keeps_calls_whose_arguments_parse(self):
         from serve.server import openai_collect
 
@@ -3895,6 +3920,19 @@ class UsageAndStatus(unittest.TestCase):
         last = [json.loads(line[6:]) for line in raw.decode().splitlines() if line.startswith("data: {")][-1]
         self.assertIn(last["type"], ("response.completed", "response.incomplete"))
         self.assertAlmostEqual(last["timings"]["predicted_per_second"], 50.0, delta=0.1)   # 20 ms a token
+
+    def test_monitor_keeps_streamed_response_timings(self):
+        with mock.patch.object(self.svc, "api_monitor", True):
+            for limit, event in ((20, "response.completed"), (1, "response.incomplete")):
+                with self.subTest(max_output_tokens=limit):
+                    body = {"model": "x", "input": "hi", "max_output_tokens": limit, "stream": True}
+                    status, raw = self.request("/v1/responses", body)
+                    self.assertEqual(status, 200)
+                    last = [json.loads(line[6:]) for line in raw.decode().splitlines() if line.startswith("data: {")][-1]
+                    self.assertEqual(last["type"], event)
+                    summary = self.svc.request_records()[0]
+                    self.assertEqual(summary.get("timings"), last["timings"])
+                    self.assertEqual(self.svc.request_records(summary["id"]).get("timings"), last["timings"])
 
     def test_anthropic(self):
         u = self.chat("/v1/messages")["usage"]

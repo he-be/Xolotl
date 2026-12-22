@@ -55,6 +55,17 @@ static bool cpu_avx2_ok() {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __builtin_cpu_init();
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#elif defined(_MSC_VER) && defined(_M_X64)
+    // MSVC has no __builtin_cpu_supports: without this branch every Windows build ran the scalar trellis kernels.
+    int r[4];
+    __cpuidex(r, 0, 0);
+    if (r[0] < 7) return false;                                  // leaf 7 (AVX2) not reported
+    __cpuidex(r, 1, 0);
+    const unsigned ecx1 = (unsigned) r[2];
+    if (!((ecx1 >> 27) & 1u) || !((ecx1 >> 28) & 1u) || !((ecx1 >> 12) & 1u)) return false;   // OSXSAVE, AVX, FMA
+    if ((_xgetbv(0) & 6u) != 6u) return false;                   // the OS saves the XMM and YMM state
+    __cpuidex(r, 7, 0);
+    return (((unsigned) r[1]) >> 5) & 1u;                        // AVX2
 #else
     return false;
 #endif
@@ -461,7 +472,8 @@ EXL3_AVX512 void band_gemm_avx512(const Exl3Part& m, const float* const* xh, int
     constexpr int KS = kGemmK / 16;
     constexpr int TB = 6;   // 24 sums + 4 weights + the activation: 29 of the 32 registers
     for (int t = 0; t < n; ++t) std::memset(acc[t], 0, (size_t) nb * 128 * sizeof(float));
-    std::vector<float*> ab((size_t) n);
+    thread_local std::vector<float*> ab;
+    ab.resize((size_t) n);
     for (int ks0 = 0; ks0 < m.k / 16; ks0 += KS) {
         const int ks1 = std::min(m.k / 16, ks0 + KS), kr = (ks1 - ks0) * 16;
         for (int bb = 0; bb < nb; ++bb) {
@@ -951,7 +963,8 @@ EXL3_AVX2 void band_gemm_avx2(const Exl3Part& m, const float* const* xh, int n, 
     constexpr int KS = kGemmK / 16;
     constexpr int TB = 3;   // 12 sums + 4 weights of the 16 registers
     for (int t = 0; t < n; ++t) std::memset(acc[t], 0, (size_t) nb * 128 * sizeof(float));
-    std::vector<float*> ab((size_t) n);
+    thread_local std::vector<float*> ab;
+    ab.resize((size_t) n);
     for (int ks0 = 0; ks0 < m.k / 16; ks0 += KS) {
         const int ks1 = std::min(m.k / 16, ks0 + KS), kr = (ks1 - ks0) * 16;
         for (int bb = 0; bb < nb; ++bb) {

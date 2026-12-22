@@ -26,8 +26,10 @@ import copy
 import json
 import time
 import uuid
+from typing import Iterator
 
-from serve.frontend import Event, _late_system_to_user, _parts_of, _stable_tool_order, effort_kwargs, tool_choice_of
+from serve.frontend import (Event, _late_system_to_user, _order_chat_tool_results, _parts_of, _stable_tool_order,
+                            effort_kwargs, tool_choice_of)
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -223,7 +225,7 @@ def input_messages(req: dict) -> list[dict]:
         else:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
-    _order_tool_results(messages)
+    _order_chat_tool_results(messages)
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path
     lead = 0
@@ -232,35 +234,6 @@ def input_messages(req: dict) -> list[dict]:
     if lead > 1:
         messages[:lead] = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}]
     return _late_system_to_user(messages)
-
-
-def _order_tool_results(messages):
-    """The template places tool results by position: each run of tool messages is put in the order of the calls of
-    the assistant turn before it (a client may send the results in the order they finished), then the private call
-    ids are dropped."""
-    i = 0
-    while i < len(messages):
-        if messages[i]["role"] != "tool":
-            i += 1
-            continue
-        j = i
-        while j < len(messages) and messages[j]["role"] == "tool":
-            j += 1
-        prev = messages[i - 1] if i else {}
-        order = [c.get("_call_id") for c in prev.get("tool_calls") or []] if prev.get("role") == "assistant" else []
-        valid_calls = [cid for cid in order if isinstance(cid, str) and cid]
-        if valid_calls and len(valid_calls) == len(set(valid_calls)):
-            rank = {cid: k for k, cid in enumerate(order) if isinstance(cid, str) and cid}
-            messages[i:j] = sorted(
-                messages[i:j],
-                key=lambda m: rank.get(m.get("_call_id"), len(order))
-                if isinstance(m.get("_call_id"), str) else len(order),
-            )
-        i = j
-    for m in messages:
-        m.pop("_call_id", None)
-        for c in m.get("tool_calls") or []:
-            c.pop("_call_id", None)
 
 
 def request_tools(req: dict):
@@ -697,20 +670,22 @@ class Assembler:
             item["namespace"] = namespace
         return item
 
-    def finish(self, done: dict, validate=None) -> list[dict]:
+    def finish(self, done: dict, validate=None) -> Iterator[dict]:
         """The end: close what is open, then response.completed (or .incomplete when max_output_tokens ran out).
         `validate(text, finish)` checks a structured answer and returns its text (or raises)."""
         length = done.get("finish") == "length"
         # a call still open was cut off (its tool_call never came, #211): incomplete, whatever the finish
         unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call")
-        out = self.close("incomplete" if length or unfinished else "completed")
+        # A budget exhausted during reasoning leaves no JSON to validate. Send the closing events
+        # before validation can raise, or the stream skips their sequence numbers on its way to response.failed.
+        yield from self.close("incomplete" if length or unfinished else "completed")
         if self.json_mode:
             text = "".join(self.json_text)
             self.json_text = []
             if self.called:
-                out += self._release(text, status="incomplete" if length else "completed")  # beside a tool call (#782)
+                yield from self._release(text, status="incomplete" if length else "completed")  # beside a tool call (#782)
             else:
-                out += self._release(validate(text, done.get("finish")))
+                yield from self._release(validate(text, done.get("finish")))
         n = done.get("completion_tokens", 0)
         prompt = done.get("prompt_tokens", self.prompt_tokens)
         self.response["usage"] = {
@@ -720,10 +695,11 @@ class Assembler:
         if length:
             self.response["status"] = "incomplete"
             self.response["incomplete_details"] = {"reason": "max_output_tokens"}
-            return out + [self._with_timings(self.event("response.incomplete", response=self.snapshot()), done)]
+            yield self._with_timings(self.event("response.incomplete", response=self.snapshot()), done)
+            return
         self.response["status"] = "completed"
         self.response["completed_at"] = int(time.time())
-        return out + [self._with_timings(self.event("response.completed", response=self.snapshot()), done)]
+        yield self._with_timings(self.event("response.completed", response=self.snapshot()), done)
 
     @staticmethod
     def _with_timings(event: dict, done: dict) -> dict:
