@@ -442,6 +442,118 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 #endif
 }
 
+namespace {
+// byte k = 0xFF when sign bit k of the 7-bit index (+ even parity) is set, 0x01 otherwise; constexpr = no static initializer here
+struct Iq2Signs {
+    uint64_t v[128];
+    constexpr Iq2Signs() : v{} {
+        for (int i = 0; i < 128; ++i) {
+            int par = 0;
+            for (int k = 0; k < 7; ++k) par ^= (i >> k) & 1;
+            const int s = i | (par << 7);
+            uint64_t r = 0;
+            for (int k = 0; k < 8; ++k) r |= (uint64_t)(((s >> k) & 1) ? 0xFF : 0x01) << (8 * k);
+            v[i] = r;
+        }
+    }
+};
+constexpr Iq2Signs kIq2Signs{};
+alignas(64) constexpr uint64_t kIq2Grid[256] = {
+#include "nc_iq2xxs_grid.inc"
+};
+}  // namespace
+
+// IQ2_XXS: 32 weights are decoded once (four grid entries, four sign entries, one scale) and applied to every token.
+void nc_iq2xxs_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                       int cnt, int K, float* out_m) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int nsb = K >> 8;
+    __m256 acc[8];
+    for (int m = 0; m < cnt; ++m) acc[m] = _mm256_setzero_ps();
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = row + (size_t)sb * 66u;
+        _mm_prefetch(reinterpret_cast<const char*>(p + 2048), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(p + 2048 + 64), _MM_HINT_T0);
+        const float d = fp16_u16_to_f32_avx2(rd_u16_avx2(p)) * 0.125f;
+        for (int b = 0; b < 8; ++b) {
+            uint32_t w0, w1;
+            std::memcpy(&w0, p + 2 + 8 * b, 4);
+            std::memcpy(&w1, p + 6 + 8 * b, 4);
+            const __m256i g = _mm256_set_epi64x((long long)kIq2Grid[w0 >> 24], (long long)kIq2Grid[(w0 >> 16) & 255u],
+                                                (long long)kIq2Grid[(w0 >> 8) & 255u], (long long)kIq2Grid[w0 & 255u]);
+            const __m256i sg = _mm256_set_epi64x((long long)kIq2Signs.v[(w1 >> 21) & 127u], (long long)kIq2Signs.v[(w1 >> 14) & 127u],
+                                                 (long long)kIq2Signs.v[(w1 >> 7) & 127u], (long long)kIq2Signs.v[w1 & 127u]);
+            const __m256i sc = _mm256_set1_epi16((short)(2u * (w1 >> 28) + 1u));
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1& a = act_ptrs[m][(sb << 3) + b];
+                const __m256i aq = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.qs));
+                const __m256i p16 = _mm256_maddubs_epi16(g, _mm256_sign_epi8(aq, sg));
+                acc[m] = _mm256_fmadd_ps(_mm256_set1_ps(d * a.d), _mm256_cvtepi32_ps(_mm256_madd_epi16(p16, sc)), acc[m]);
+            }
+        }
+    }
+    for (int m = 0; m < cnt; ++m) out_m[m] = hsum256_ps_avx2(acc[m]);
+#else
+    (void)row; (void)act_ptrs; (void)K;
+    for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f;
+#endif
+}
+
+namespace {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+// t[i3] : t[i2] : t[i1] : t[i0] from load-only broadcasts and blends (no inserts: they all want the one shuffle port)
+inline __m256i iq2_tab4(const uint64_t* t, unsigned i0, unsigned i1, unsigned i2, unsigned i3) {
+    const __m256i a = _mm256_set1_epi64x((long long)t[i0]), b = _mm256_set1_epi64x((long long)t[i1]);
+    const __m256i c = _mm256_set1_epi64x((long long)t[i2]), e = _mm256_set1_epi64x((long long)t[i3]);
+    return _mm256_blend_epi32(_mm256_blend_epi32(a, b, 0x0C), _mm256_blend_epi32(c, e, 0xC0), 0xF0);
+}
+#endif
+}  // namespace
+
+// IQ2_XXS, one token, four rows in lockstep (most cold experts have one token in a decode / verify step): four independent
+// sums, so no row waits for its own previous add.  Same terms in the same order per row as the one-row form.
+void nc_iq2xxs_4rows_avx2_impl(const uint8_t* rows, size_t rb, const NcCpuActQ8_1* act, int K, float* out4) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int nsb = K >> 8;
+    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p[4];
+        float d[4];
+        alignas(32) uint32_t sc[4][8];
+        for (int r = 0; r < 4; ++r) {
+            p[r] = rows + (size_t)r * rb + (size_t)sb * 66u;
+            _mm_prefetch(reinterpret_cast<const char*>(p[r] + 4u * rb), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(p[r] + 4u * rb + 64), _MM_HINT_T0);
+            d[r] = fp16_u16_to_f32_avx2(rd_u16_avx2(p[r])) * 0.125f;
+            for (int b = 0; b < 8; ++b) {
+                uint32_t w1;
+                std::memcpy(&w1, p[r] + 6 + 8 * b, 4);
+                sc[r][b] = (2u * (w1 >> 28) + 1u) * 0x10001u;
+            }
+        }
+        const NcCpuActQ8_1* a = act + (sb << 3);
+        for (int b = 0; b < 8; ++b) {
+            const __m256i aq = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a[b].qs));
+            const float ad = a[b].d;
+            for (int r = 0; r < 4; ++r) {
+                const uint8_t* q = p[r] + 2 + 8 * b;
+                uint32_t w1;
+                std::memcpy(&w1, q + 4, 4);
+                const __m256i g = iq2_tab4(kIq2Grid, q[0], q[1], q[2], q[3]);
+                const __m256i sg = iq2_tab4(kIq2Signs.v, w1 & 127u, (w1 >> 7) & 127u, (w1 >> 14) & 127u, (w1 >> 21) & 127u);
+                const __m256i p16 = _mm256_maddubs_epi16(g, _mm256_sign_epi8(aq, sg));
+                const __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi32((int)sc[r][b]));
+                acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(d[r] * ad), _mm256_cvtepi32_ps(p32), acc[r]);
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r) out4[r] = hsum256_ps_avx2(acc[r]);
+#else
+    (void)rows; (void)rb; (void)act; (void)K;
+    for (int r = 0; r < 4; ++r) out4[r] = 0.0f;
+#endif
+}
+
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept {
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))

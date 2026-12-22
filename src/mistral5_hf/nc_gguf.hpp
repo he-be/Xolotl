@@ -39,6 +39,7 @@ enum class NcQuantType : uint8_t {
     S3_K      = 12,  // Strata S3_K (256 elems, 102 B, fwht64)
     S2_K      = 13,  // Strata S2_K (256 elems, 70 B, fwht64)
     Q2_K      = 17,  // 256 elems, 84 B
+    IQ2_XXS   = 18,  // 256 elems, 66 B (GGUF type 16; routed experts only)
     Q4_0      = 24,  // 32 elems, 18 B
     Q4_1      = 25,  // 32 elems, 20 B
     Q5_0      = 26,  // 32 elems, 22 B
@@ -61,6 +62,7 @@ inline bool nc_qtype_from_gguf(uint32_t gid, NcQuantType& out) noexcept {
         case 12: out = NcQuantType::Q4_K;      return true;
         case 13: out = NcQuantType::Q5_K;      return true;
         case 14: out = NcQuantType::Q6_K;      return true;
+        case 16: out = NcQuantType::IQ2_XXS;   return true;
         case 30: out = NcQuantType::BF16;      return true;
         case 39: out = NcQuantType::MXFP4_BLK; return true;
         default: out = NcQuantType::UNKNOWN;   return false;
@@ -79,6 +81,7 @@ inline const char* nc_qtype_name(NcQuantType qt) noexcept {
         case NcQuantType::Q5_1:      return "Q5_1";
         case NcQuantType::Q8_0:      return "Q8_0";
         case NcQuantType::Q2_K:      return "Q2_K";
+        case NcQuantType::IQ2_XXS:   return "IQ2_XXS";
         case NcQuantType::Q3_K:      return "Q3_K";
         case NcQuantType::Q4_K:      return "Q4_K";
         case NcQuantType::Q5_K:      return "Q5_K";
@@ -106,6 +109,7 @@ inline int nc_qtype_block_elems(NcQuantType qt) noexcept {
         case NcQuantType::MXFP4_OCP:
         case NcQuantType::MXFP4_BLK: return 32;
         case NcQuantType::Q2_K:
+        case NcQuantType::IQ2_XXS:
         case NcQuantType::Q3_K:
         case NcQuantType::Q4_K:
         case NcQuantType::Q5_K:
@@ -130,6 +134,7 @@ inline size_t nc_qtype_block_bytes(NcQuantType qt) noexcept {
         case NcQuantType::Q5_1:      return 24;
         case NcQuantType::Q8_0:      return 34;
         case NcQuantType::Q2_K:      return 84;
+        case NcQuantType::IQ2_XXS:   return 66;
         case NcQuantType::Q3_K:      return 110;
         case NcQuantType::Q4_K:      return 144;
         case NcQuantType::Q5_K:      return 176;
@@ -155,7 +160,7 @@ inline size_t nc_qtype_row_bytes(NcQuantType qt, int64_t K) noexcept {
 inline bool nc_qtype_is_kquant(NcQuantType qt) noexcept {
     return qt == NcQuantType::Q4_0 || qt == NcQuantType::Q4_1 ||
            qt == NcQuantType::Q5_0 || qt == NcQuantType::Q5_1 ||
-           qt == NcQuantType::Q8_0 || qt == NcQuantType::Q2_K ||
+           qt == NcQuantType::Q8_0 || qt == NcQuantType::Q2_K || qt == NcQuantType::IQ2_XXS ||
            qt == NcQuantType::Q3_K || qt == NcQuantType::Q4_K ||
            qt == NcQuantType::Q5_K || qt == NcQuantType::Q6_K;
 }
@@ -384,6 +389,34 @@ inline void dequant_q5_1_block(const uint8_t* p, float* out) noexcept {
         out[i] = d * (float)x + m;
     }
 }
+inline const uint64_t* iq2xxs_grid() noexcept {
+    alignas(64) static constexpr uint64_t g[256] = {
+#include "nc_iq2xxs_grid.inc"
+    };
+    return g;
+}
+// 7-bit sign index -> 8 sign bits (bit 7 = even parity), ggml's ksigns_iq2xs
+inline uint32_t iq2_ksigns(uint32_t i) noexcept {
+    i &= 127u;
+    uint32_t p = i ^ (i >> 4); p ^= p >> 2; p ^= p >> 1;
+    return i | ((p & 1u) << 7);
+}
+// IQ2_XXS, 66 B / 256 elements: d (fp16), then per 32 elements u32 = four grid indices and u32 = four 7-bit sign indices + 4-bit scale (bits 28..31).
+inline void dequant_iq2_xxs_block(const uint8_t* p, float* out) noexcept {
+    const float d = fp16_to_f32(rd_u16(p));
+    for (int b = 0; b < 8; ++b) {
+        const uint32_t w0 = rd_u32(p + 2 + 8 * b), w1 = rd_u32(p + 6 + 8 * b);
+        const float db = d * (0.125f * (float)(2u * (w1 >> 28) + 1u));
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = iq2xxs_grid()[(w0 >> (8 * l)) & 255u];
+            const uint32_t s = iq2_ksigns(w1 >> (7 * l));
+            for (int k = 0; k < 8; ++k) {
+                const float v = db * (float)((g >> (8 * k)) & 255u);
+                out[32 * b + 8 * l + k] = ((s >> k) & 1u) ? -v : v;
+            }
+        }
+    }
+}
 inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int64_t K) noexcept {
     switch (qt) {
         case NcQuantType::F32:
@@ -412,6 +445,9 @@ inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int6
             return true;
         case NcQuantType::Q2_K:
             for (int64_t b = 0; b < K / 256; ++b) dequant_q2_k_block(src + b * 84, dst + b * 256);
+            return true;
+        case NcQuantType::IQ2_XXS:
+            for (int64_t b = 0; b < K / 256; ++b) dequant_iq2_xxs_block(src + b * 66, dst + b * 256);
             return true;
         case NcQuantType::Q4_0:
             for (int64_t b = 0; b < K / 32; ++b) dequant_q4_0_block(src + b * 18, dst + b * 32);

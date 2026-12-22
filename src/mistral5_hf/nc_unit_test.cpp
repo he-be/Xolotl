@@ -632,6 +632,11 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
                 std::memcpy(p + 0, &d, 2);
                 std::memcpy(p + 2, &m, 2);
             }
+        } else if (qt == NcQuantType::IQ2_XXS) {
+            for (int sb = 0; sb < K / 256; ++sb) {
+                uint16_t d = ut_f32_to_f16(sd(rng));
+                std::memcpy(row + (size_t)sb * 66u, &d, 2);
+            }
         } else if (qt == NcQuantType::Q2_K) {
             for (int sb = 0; sb < K / 256; ++sb) {
                 uint8_t* p = row + (size_t)sb * 84u;
@@ -650,10 +655,10 @@ static bool test_kquant_cuda_and_cpu_parity() {
     cublasHandle_t cublas = nullptr;
     cublasCreate(&cublas);
 
-    const NcQuantType qts[10] = {
+    const NcQuantType qts[11] = {
         NcQuantType::Q4_K, NcQuantType::Q6_K, NcQuantType::Q5_K, NcQuantType::Q3_K, NcQuantType::Q8_0,
         NcQuantType::Q4_0, NcQuantType::Q4_1, NcQuantType::Q5_0, NcQuantType::Q5_1,
-        NcQuantType::Q2_K
+        NcQuantType::Q2_K, NcQuantType::IQ2_XXS
     };
     const int N = 128, K = 768;
     const int M_list[4] = {1, 4, 6, 16};

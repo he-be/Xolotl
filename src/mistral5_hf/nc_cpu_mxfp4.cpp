@@ -425,6 +425,20 @@ inline void kquant_row_multi_tok_scalar(NcQuantType qt, const uint8_t* row,
                 }
             }
         }
+    } else if (qt == NcQuantType::IQ2_XXS) {
+        const int nsb = K >> 8;
+        float w[256];
+        for (int sb = 0; sb < nsb; ++sb) {
+            nc_dq::dequant_iq2_xxs_block(row + (size_t)sb * 66u, w);
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1* a = act_ptrs[m] + (sb << 3);
+                for (int b = 0; b < 8; ++b) {
+                    float s = 0.0f;
+                    for (int l = 0; l < 32; ++l) s += w[32 * b + l] * (float)a[b].qs[l];
+                    acc[m] += a[b].d * s;
+                }
+            }
+        }
     } else if (qt == NcQuantType::Q4_0) {
         const int nb = K >> 5;
         for (int b = 0; b < nb; ++b) {
@@ -528,6 +542,17 @@ void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept {
     }
 }
 
+bool nc_kquant_4rows_cpu(NcQuantType qt, const uint8_t* rows, size_t rb, const NcCpuActQ8_1* act, int K, float* out4) noexcept {
+#if defined(NC_HAVE_AVX2_TU)
+    if (qt == NcQuantType::IQ2_XXS && nc_cpu_has_avx2()) {
+        nc_iq2xxs_4rows_avx2_impl(rows, rb, act, K, out4);
+        return true;
+    }
+#endif
+    (void)qt; (void)rows; (void)rb; (void)act; (void)K; (void)out4;
+    return false;
+}
+
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept {
 #if defined(NC_HAVE_AVX2_TU)
@@ -537,6 +562,7 @@ void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
             case NcQuantType::Q6_K: nc_q6k_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::Q5_K: nc_q5k_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::Q3_K: nc_q3k_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::IQ2_XXS: nc_iq2xxs_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::Q8_0: nc_q8_0_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             default: break;
         }
@@ -844,7 +870,14 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     act_ptrs[m] = kq_x_q8_.data() + static_cast<size_t>(grp.token_idx[m]) * kq_per_H;
                 }
                 float om[8];
-                for (int r = r0; r < r1; ++r) {
+                int r = r0;
+                if (cnt == 1) {
+                    float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                    for (; r + 3 < r1 && nc_kquant_4rows_cpu(grp.w1_qtype, grp.w1_packed + static_cast<size_t>(r) * rb, rb, act_ptrs[0], H, om); r += 4) {
+                        for (int j = 0; j < 4; ++j) dst[r + j] = clamped_relu2_scalar(om[j], cur_clamp_);
+                    }
+                }
+                for (; r < r1; ++r) {
                     nc_kquant_row_multi_tok_cpu(grp.w1_qtype, grp.w1_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, H, om);
                     for (int m = 0; m < cnt; ++m) {
                         inter_buf_[static_cast<size_t>(ioff + m) * I + r] = clamped_relu2_scalar(om[m], cur_clamp_);
@@ -985,7 +1018,14 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     act_ptrs[m] = kq_inter_q8_.data() + static_cast<size_t>(ioff + m) * kq_per_I;
                 }
                 float om[8];
-                for (int r = r0; r < r1; ++r) {
+                int r = r0;
+                if (cnt == 1) {
+                    float* dst = my_out + static_cast<size_t>(grp.token_idx[0]) * H;
+                    for (; r + 3 < r1 && nc_kquant_4rows_cpu(grp.w2_qtype, grp.w2_packed + static_cast<size_t>(r) * rb, rb, act_ptrs[0], I, om); r += 4) {
+                        for (int j = 0; j < 4; ++j) dst[r + j] += om[j] * grp.weight[0];
+                    }
+                }
+                for (; r < r1; ++r) {
                     nc_kquant_row_multi_tok_cpu(grp.w2_qtype, grp.w2_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, I, om);
                     for (int m = 0; m < cnt; ++m) {
                         my_out[static_cast<size_t>(grp.token_idx[m]) * H + r] += om[m] * grp.weight[m];

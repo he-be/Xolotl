@@ -73,6 +73,9 @@ float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
 
+// One token, four consecutive rows at once; false = no such kernel for qt on this CPU (use the row form).
+bool nc_kquant_4rows_cpu(NcQuantType qt, const uint8_t* rows, size_t rb, const NcCpuActQ8_1* act, int K, float* out4) noexcept;
+
 class CpuMxfp4Pool {
 public:
     explicit CpuMxfp4Pool(int num_threads = 0);
@@ -176,6 +179,9 @@ void nc_q5k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
                                     int cnt, int K, float* out_m) noexcept;
 void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept;
+void nc_iq2xxs_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                       int cnt, int K, float* out_m) noexcept;
+void nc_iq2xxs_4rows_avx2_impl(const uint8_t* rows, size_t rb, const NcCpuActQ8_1* act, int K, float* out4) noexcept;
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept;

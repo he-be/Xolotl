@@ -68,6 +68,9 @@ struct NcStats {
     uint64_t peer_expert_hits = 0;
     uint64_t cpu_expert_misses = 0;
     uint64_t lru_promotions = 0;
+    double router_wait_ms[2] = {0, 0};   // host waiting for the router of a MoE layer, per GPU slot
+    double cpu_wait_ms[2] = {0, 0};      // host waiting for the CPU experts after the GPU work was queued
+    double help_wait_ms = 0;             // host waiting for the first GPU's part of the second GPU's cold experts
     uint64_t mtp_drafted = 0;
     uint64_t mtp_accepted = 0;
     uint64_t mtp_steps = 0;
@@ -79,6 +82,8 @@ struct NcStats {
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
+        for (int i = 0; i < 2; ++i) router_wait_ms[i] = cpu_wait_ms[i] = 0;
+        help_wait_ms = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
@@ -345,6 +350,9 @@ public:
     // as plain sampling with the same parameters. Draws from `rng`.
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
                          std::vector<int>& out_tokens, std::string& err);
+
+    // --force-ids: the trunk pass of one MTP verify step (T <= 6 tokens, GDP history recorded, no draft) on given tokens
+    bool forced_verify_pass(const int* token_ids, int T, std::string& err);
 
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }

@@ -475,7 +475,9 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
     cfg.gdp_v_head_dim = (cfg.gdp_n_v_heads > 0) ? (ssm_inner / cfg.gdp_n_v_heads) : 64;
 
     // Optional GDP decay lower bound (e.g. -20.0 on NemoChonk-Flash-422B)
-    if (const auto* lb = gguf.get_meta("nemochonk.ssm.decay_lower_bound")) {
+    const auto* lb = gguf.get_meta("nemochonk.ssm.decay_lower_bound");
+    if (!lb) lb = gguf.get_meta("nemochonk.ssm.decay_min");   // llama.cpp's converter
+    if (lb) {
         cfg.has_gdp_decay_lower_bound = true;
         cfg.gdp_decay_lower_bound = (float)lb->as_f64(-20.0);
     }

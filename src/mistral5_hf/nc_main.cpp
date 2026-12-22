@@ -202,6 +202,52 @@ static int run_capture_rows(NcEngine& eng, const std::string& ids_file, int max_
     return 0;
 }
 
+// --force-ids FILE [--force-chunk N]: feed the ids of FILE (CSV) after the --ids prompt in steps of N (default 4) through the
+// verify path and time it: a fixed text, so two placements or engines are compared on the same routing.
+static int run_force_ids(NcEngine& eng, const std::vector<int>& prompt, const std::string& file, int step) {
+    std::ifstream f(file);
+    std::vector<int> ids;
+    long v = 0;
+    bool in = false;
+    for (char c; f.get(c);) {
+        if (c >= '0' && c <= '9') { v = v * 10 + (c - '0'); in = true; }
+        else if (in) { ids.push_back((int)v); v = 0; in = false; }
+    }
+    if (in) ids.push_back((int)v);
+    if (ids.empty() || prompt.empty()) { std::fprintf(stderr, "ERROR: --force-ids needs ids in FILE and a --ids prompt\n"); return 2; }
+    step = std::clamp(step, 1, 6);
+    std::string err;
+    eng.reset_state();
+    int nxt = 0;
+    if (!eng.forward_tokens(prompt.data(), (int)prompt.size(), false, nullptr, &nxt, err)) { std::fprintf(stderr, "ERROR: %s\n", err.c_str()); return 1; }
+    eng.reset_stats();
+    using clk = std::chrono::steady_clock;
+    const auto t0 = clk::now();
+    auto tq = t0;
+    long steps = 0, sq = 0;
+    size_t q = ids.size() / 4, nq = q;
+    for (size_t i = 0; i < ids.size(); i += (size_t)step) {
+        const int n = (int)std::min(ids.size() - i, (size_t)step);
+        if (!eng.forced_verify_pass(ids.data() + i, n, err)) { std::fprintf(stderr, "ERROR: %s\n", err.c_str()); return 1; }
+        ++steps;
+        if (i + (size_t)n >= nq) {
+            const auto t = clk::now();
+            std::fprintf(stderr, "[nc] forced decode up to %zu: %.2f ms/step in this part\n", i + (size_t)n,
+                         std::chrono::duration<double, std::milli>(t - tq).count() / (double)std::max(1L, steps - sq));
+            tq = t; sq = steps; nq += q;
+        }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    const auto& st = eng.stats();
+    std::fprintf(stderr, "[nc] forced decode: %zu tokens, %ld steps of %d, %.1f ms, %.2f ms/step; experts: gpu %llu peer %llu cpu %llu of %llu, promoted %llu\n",
+                 ids.size(), steps, step, ms, ms / (double)steps, (unsigned long long)st.vram_expert_hits, (unsigned long long)st.peer_expert_hits,
+                 (unsigned long long)st.cpu_expert_misses, (unsigned long long)st.total_expert_lookups, (unsigned long long)st.lru_promotions);
+    std::fprintf(stderr, "[nc] forced decode, ms/step: router wait %.2f + %.2f, CPU expert wait %.2f + %.2f (first + second GPU), helper wait %.2f\n",
+                 st.router_wait_ms[0] / (double)steps, st.router_wait_ms[1] / (double)steps,
+                 st.cpu_wait_ms[0] / (double)steps, st.cpu_wait_ms[1] / (double)steps, st.help_wait_ms / (double)steps);
+    return 0;
+}
+
 void print_usage() {
     std::fprintf(stderr,
         "xolotl-mistral-hf %s - Xolotl engine for Mistral 5 (NemoChonk Nano-95B & Flash-422B)\n\n"
@@ -848,7 +894,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
-    std::string render_in, render_out, ids_file, abl_out;
+    std::string render_in, render_out, ids_file, abl_out, force_ids;
+    int force_chunk = 4;
     int capture_max_rows = 0;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
@@ -944,6 +991,8 @@ int main(int argc, char** argv) {
         else if (a == "--capture-h") opts.capture_h_dir = nx();
         else if (a == "--capture-h-keys") opts.capture_h_keys = nx();
         else if (a == "--ids-file") ids_file = nx();
+        else if (a == "--force-ids") force_ids = nx();
+        else if (a == "--force-chunk") force_chunk = std::atoi(nx().c_str());
         else if (a == "--abl-capture") { abl_out = nx(); opts.abl_capture = true; }
         else if (a == "--abl-proj") opts.abl_proj = nx();
         else if (a == "--logits-dump") opts.logits_dump = nx();
@@ -1021,6 +1070,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!force_ids.empty()) return run_force_ids(eng, parse_csv_ints(ids_csv), force_ids, force_chunk);
     if (!ids_file.empty()) return run_capture_rows(eng, ids_file, capture_max_rows, opts, abl_out);
     if (do_serve) return run_serve(eng, opts);
     if (http_port > 0) {
