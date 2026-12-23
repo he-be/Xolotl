@@ -263,6 +263,34 @@ def same_tokens(a, b) -> bool:
     return all(x == y or {x, y} == {f"[PAD{i}]", TT.reserved_name(i)} for i, (x, y) in enumerate(zip(a, b)))
 
 
+def engram_files(paths, kv, out: Path):
+    """--engram: one GGUF per Engram layer, in layer order, read where it is: (the joined table's TensorInfo, meta.engram.files)."""
+    from arch.deepseek41 import ENGRAM_ROW_VALUES, ENGRAM_TENSOR, P, engram_row_bytes
+    from gguf_reader import GGUFFile, TensorInfo
+    layers, sizes = kv.get(P + "ple.layers") or [], [int(x) for x in kv.get(P + "ple.head_vocab_sizes") or []]
+    if not layers or len(paths) != len(layers) or len(sizes) % len(layers):
+        raise S.ConvertError(f"--engram: {len(paths)} tables for the model's Engram layers {list(layers)}")
+    heads, files, types, here = len(sizes) // len(layers), [], {}, out.resolve().parent
+    for i, p in enumerate(Path(x).resolve() for x in paths):
+        g = GGUFFile(p)
+        if len(g.tensors) != 1:
+            raise S.ConvertError(f"{p.name}: an Engram table file holds one tensor, this one {len(g.tensors)}")
+        t = g.tensors[0]
+        row = engram_row_bytes(t.type_id, ENGRAM_ROW_VALUES)
+        want = sum(sizes[i * heads:(i + 1) * heads])
+        if row == 0 or len(t.shape) != 2 or int(t.shape[0]) != ENGRAM_ROW_VALUES or int(t.shape[1]) != want:
+            raise S.ConvertError(f"{p.name}: {t.name} is {t.type_name} {list(t.shape)}; layer {layers[i]} needs {want} rows")
+        at = g.data_start + t.offset
+        if at + want * row > p.stat().st_size:
+            raise S.ConvertError(f"{p.name}: truncated")
+        types[t.type_id] = t.type_name
+        files.append({"path": p.relative_to(here).as_posix() if p.is_relative_to(here) else str(p), "offset": at, "rows": want})
+    if len(types) != 1:
+        raise S.ConvertError("--engram: the tables have different types")
+    (tid, tname), = types.items()
+    return TensorInfo(ENGRAM_TENSOR, [ENGRAM_ROW_VALUES, sum(f["rows"] for f in files)], tid, tname, 0), files
+
+
 def convert(a) -> None:
     out = Path(a.out)
     if out.exists() and not a.force:
@@ -318,12 +346,17 @@ def convert(a) -> None:
     err = None
     try:
         print("reading the source GGUFs ...", flush=True)
-        model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
+        engram = getattr(a, "engram", None)
+        model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None or engram else frozenset(),
                               size_of=lambda name, t: arch.own_section_bytes(name, t),
                               ignore_meta=getattr(a, "ignore_meta", None) or ())
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
         kv, tensors = source_tensors(model, arch.own_sections)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
+        table_files = None
+        if engram:
+            table, table_files = engram_files(engram, kv, out)
+            own = {table.name: table}
         if not arch.side_sections:
             arch.check(kv, own)
         arch.check_tensors({n: t for n, _, _, _, t in tensors}, kv)
@@ -424,6 +457,8 @@ def convert(a) -> None:
             own_entries = {}
             copied = []
             for name, section in arch.own_sections.items():
+                if table_files is not None:   # --engram: the tables stay in their files
+                    continue
                 t = own[name]
                 if name in model.short:   # its shard stops after the header: the same tensor's section in the base
                     size = arch.own_section_bytes(name, t)
@@ -547,6 +582,10 @@ def convert(a) -> None:
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
                 **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
             }
+            if table_files is not None:
+                meta["engram"].pop("section")
+                meta["engram"]["files"] = table_files
+                meta["sources"] += [source_record(Path(p)) for p in engram]
             if mtp_lost:
                 meta["mtp"] = None   # the MTP layer was left out
             if mtp_gguf is not None:
@@ -629,6 +668,9 @@ def main():
     ap.add_argument("--hf-dir", metavar="DIR", help="Hy4-flash directory or NemoChonk release components (params, Tekken, MTP, optional vision)")
     ap.add_argument("--verify", metavar="PACK.xolotl", help="read PACK back against its source --gguf and report; writes nothing")
     ap.add_argument("--dspark", metavar="FILE|DIR", help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")
+    ap.add_argument("--engram", action="append", metavar="FILE",
+                    help="deepseek41 --gguf: one GGUF per Engram layer, in layer order, read where it is in place of the "
+                         "model's own table (whose shard may then stop after its header)")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
                     help="the layers (e.g. 0,5,10-12) whose routed experts are MXFP8, rounded once from BF16: with a gemma4 "
@@ -859,6 +901,8 @@ def main():
         ap.error("--out is required")
     if a.dspark and (a.checkpoint or a.requant_dense_q6k or a.sections_from):
         ap.error("--dspark goes with --gguf")
+    if a.engram and (not a.gguf or a.checkpoint or a.sections_from or source_architecture(Path(a.gguf[0])) != "deepseek41"):
+        ap.error("--engram goes with a deepseek41 --gguf")
     if a.requant_dense_q6k:
         if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2:
             ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")
