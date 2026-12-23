@@ -103,6 +103,7 @@ struct ExpertTierSpec {
     /// computing `plan_homes`'s `ram_cap` (`core::policy::split_ram_share`). 0/0: the tier owns every MoE layer.
     int profile_layers = 0;
     int profile_layer_lo = 0;
+    bool whole_ram = false;      ///< the other layers of the profile are another machine's: this tier has this one's RAM to itself
     /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
     /// experts and kPromoteUses with the file's, the way the first model ran them.
     int admit_uses = 0;

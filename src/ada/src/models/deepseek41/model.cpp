@@ -340,6 +340,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (cards() > 1 || net_ != net::Role::None) {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
+        s.whole_ram = net_ != net::Role::None;
     }
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
