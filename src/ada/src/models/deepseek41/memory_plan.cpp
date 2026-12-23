@@ -59,8 +59,9 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length > 0 ? g.context_length : ctxp::kLegacyContext;
-    p.experts_total = (int64_t) g.n_layers * g.n_expert;
-    for (const ExpertLayer& e : m.pack_.experts) p.experts_total_bytes += e.total_bytes(g.n_expert);
+    const int layers = m.layer_hi() - m.layer_lo();   // this machine's
+    p.experts_total = (int64_t) layers * g.n_expert;
+    for (int l = m.layer_lo(); l < m.layer_hi(); ++l) p.experts_total_bytes += m.pack_.experts[(size_t) l].total_bytes(g.n_expert);
     p.host.available = ask.host_available;
     model::CardMemory c;
     c.device = ask.cards[0].device;
@@ -69,14 +70,18 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     c.reserve = (uint64_t) reserve.mib << 20;
     // load(): every dense tensor to the card, one allocation each; the token embedding and the Engram table stay in the file
-    for (const auto& [name, t] : m.pack_.tensors) c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t));
+    for (const auto& [name, t] : m.pack_.tensors) {
+        const int tl = model::pack_json::tensor_layer(name);
+        if (tl >= 0 ? m.card_of(tl) < 0 : m.net_front()) continue;   // the other machine of a net split reads it
+        c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t));
+    }
     if (req.ple_io == "ram" && m.pack_.engram.present) p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
     p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
     const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;
     // resolve_context(): the caches of a full context against what the weights leave
     std::vector<int> ratios;
     for (int il = 0; il < g.n_layers; ++il)
-        if (ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
+        if (m.net_ != net::Role::None ? m.keeps_cache(il, 0) : ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
     const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, ratios, fmt);
     if (c.weights > c.free) {
         p.why = "deepseek41: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
@@ -124,7 +129,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.modules = r.modules;
     t.caches = r.caches;
     t.vram_floor = c.reserve;
-    t.cap = req.expert_cache > 0 ? req.expert_cache / g.n_layers : -1;
+    t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
     platform::HostMemory hm;
     t.host_available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
     t.host_total = std::min(platform::total_physical_memory(), hm.cgroup_limit);
@@ -136,7 +141,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff);
     peers.reserve = (uint64_t) spec.peer_reserve_mib << 20;
     for (size_t i = 0; i < spec.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) spec.peer_reserve_for(i) << 20);
-    model::plan_tier_card(c, t, g.n_layers, "deepseek41: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
+    model::plan_tier_card(c, t, layers, "deepseek41: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
 }
 
 }  // namespace xolotl::models::deepseek41
