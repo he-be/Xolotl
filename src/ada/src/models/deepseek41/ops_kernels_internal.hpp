@@ -253,7 +253,7 @@ public:
 
     void* fixed_extra() const override { return extra_; }
     bool cut_rows(int64_t pos, int n, uint8_t* latents, uint8_t* keys, bool out, void* stream) override;
-    bool cut_cands(bool batch, int row0, int n, int32_t* cand, int32_t* cand_n, bool out, void* stream) override;
+    bool cut_cands(bool batch, int row0, int n, int32_t* cand, int32_t* cand_n, int32_t* sel, bool out, void* stream) override;
     bool attn_rows(int il, int n_segs, KernelOps* const* seg, const int* row0, const int* nr, int R, const int32_t* qpos,
                    const float* x, float* out, void* stream, std::string& err);
     Staging staging() const { return expert_staging(m_); }

@@ -164,8 +164,9 @@ public:
     /// kv-source layer's compressed rows of the positions pos..pos+n (one a position) and their index keys:
     virtual bool cut_rows(int64_t pos, int n, uint8_t* latents, uint8_t* keys, bool out, void* stream) = 0;
     /// The candidate blocks its index left for the later index sources, of a decode window's rows (`batch` false) or of the
-    /// rows row0.. of the chunk the batched attention holds: [n][kMaxCandBlocks] and their counts [n].
-    virtual bool cut_cands(bool batch, int row0, int n, int32_t* cand, int32_t* cand_n, bool out, void* stream) = 0;
+    /// rows row0.. of the chunk the batched attention holds: [n][kMaxCandBlocks] and their counts [n]. `sel` (null: not
+    /// moved): the rows the last index source selected, [n][kTopK].
+    virtual bool cut_cands(bool batch, int row0, int n, int32_t* cand, int32_t* cand_n, int32_t* sel, bool out, void* stream) = 0;
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
 };

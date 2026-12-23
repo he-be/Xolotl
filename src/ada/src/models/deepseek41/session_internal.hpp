@@ -326,10 +326,11 @@ private:
 
     // ---- a net split (net_split.hpp, session_net.cpp): the front machine's half of this session
     enum NetKind : int { kNetPrompt = 0, kNetDecode = 1, kNetPromptStart = 2 };
-    /// One frame's rows in the staging: the streams, the pre-mix, the candidate blocks, the compressed rows.
+    /// One frame's rows in the staging: the streams, the pre-mix, the candidate blocks, the selection (null when the cut
+    /// falls on an index source, which makes its own), the compressed rows.
     struct NetRows {
         float *x, *coef;
-        int32_t *cand, *cand_n;
+        int32_t *cand, *cand_n, *sel;
         uint8_t *lat, *key;
         size_t bytes;
     };

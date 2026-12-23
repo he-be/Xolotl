@@ -61,8 +61,8 @@ Config read_config() {
     c.port = std::atoi(p.c_str() + colon + 1);
     c.cut = cut ? std::atoi(cut) : 0;
     if (c.port <= 0 || c.port > 65535) c.error = "XOLOTL_NET_PEER: HOST:PORT";
-    // an index source selects for the layers after it: only there does no selection cross
-    if (c.cut != 24 && c.cut != 28 && c.cut != 32 && c.cut != 36) c.error = "XOLOTL_NET_CUT: 24, 28, 32 or 36";
+    // past the last kv-source layer: the back mirrors that one's cache alone
+    if (c.cut < 21 || c.cut > 39) c.error = "XOLOTL_NET_CUT: 21 to 39";
     return c;
 }
 

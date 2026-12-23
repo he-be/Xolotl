@@ -152,9 +152,10 @@ public:
         return true;
     }
 
-    void candidates(int32_t*& cand, int32_t*& cand_n) override {
+    void candidates(int32_t*& cand, int32_t*& cand_n, int32_t*& sel) override {
         cand = cand_;
         cand_n = cand_n_;
+        sel = ids_;
     }
 
 private:

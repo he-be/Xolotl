@@ -473,15 +473,19 @@ bool KernelOps::cut_rows(int64_t pos, int n, uint8_t* latents, uint8_t* keys, bo
            cudaMemcpyAsync(ik, keys, ib, cudaMemcpyHostToDevice, st) == cudaSuccess;
 }
 
-bool KernelOps::cut_cands(bool batch, int row0, int n, int32_t* cand, int32_t* cand_n, bool out, void* stream) {
-    int32_t *c = cand_, *cn = cand_n_;
+bool KernelOps::cut_cands(bool batch, int row0, int n, int32_t* cand, int32_t* cand_n, int32_t* sel, bool out, void* stream) {
+    int32_t *c = cand_, *cn = cand_n_, *s = ids_;
     if (batch) {
         if (!batch_) return false;
-        batch_->candidates(c, cn);
+        batch_->candidates(c, cn, s);
     }
     c += (size_t) row0 * kMaxCandBlocks;
     cn += row0;
+    s += (size_t) row0 * kTopK;
     const auto st = (cudaStream_t) stream;
+    const size_t sb = (size_t) n * kTopK * sizeof(int32_t);
+    if (sel && (out ? cudaMemcpyAsync(sel, s, sb, cudaMemcpyDeviceToHost, st) : cudaMemcpyAsync(s, sel, sb, cudaMemcpyHostToDevice, st)) != cudaSuccess)
+        return false;
     const size_t cb = (size_t) n * kMaxCandBlocks * sizeof(int32_t), nb = (size_t) n * sizeof(int32_t);
     if (out) return cudaMemcpyAsync(cand, c, cb, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
                     cudaMemcpyAsync(cand_n, cn, nb, cudaMemcpyDeviceToHost, st) == cudaSuccess;

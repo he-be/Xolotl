@@ -3,9 +3,10 @@
 // The front machine runs layers 0..cut-1 (with the Engram), the back machine layers cut.. with the head, the drafter and
 // the server. Both load the same pack. The back drives: every call that moves the conversation's state is sent to the
 // front, which waits for them inside DsModel::attach (session_net.cpp). What crosses the cut: a row's four streams and the
-// last FFN's pre-mix, layer 20's candidate blocks (the later index sources read them) and its compressed rows.
+// last FFN's pre-mix, layer 20's candidate blocks (the later index sources read them) and its compressed rows, and, when
+// the cut does not fall on an index source, the rows the last one selected (the layers up to the next one read them).
 //
-//   XOLOTL_NET_ROLE=front|back   XOLOTL_NET_PEER=HOST:PORT (front: the address it listens on)   XOLOTL_NET_CUT=24|28|32|36
+//   XOLOTL_NET_ROLE=front|back   XOLOTL_NET_PEER=HOST:PORT (front: the address it listens on)   XOLOTL_NET_CUT=21..39
 #pragma once
 
 #include <cstdint>

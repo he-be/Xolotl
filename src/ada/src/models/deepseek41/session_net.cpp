@@ -42,18 +42,21 @@ bool skip_bytes(net::Link& l, uint64_t n, std::string& err) {
 
 Session::NetRows Session::net_rows(int n) const {
     const size_t N = (size_t) n;
+    const int cut = m_.net_back() ? m_.layer_lo() : m_.layer_hi();
     const size_t x = N * kHcMult * (size_t) g_.n_embd * sizeof(float), c = N * kHcCoef * sizeof(float),
                  d = N * kMaxCandBlocks * sizeof(int32_t), dn = N * sizeof(int32_t),
+                 s = index_source(cut) == cut ? 0 : N * kTopK * sizeof(int32_t),
                  l = N * (size_t) ctxp::latent_row_bytes(m_.cache_format()), k = N * (size_t) ctxp::index_row_bytes(m_.cache_format());
     uint8_t* p = h_net_;
     NetRows r{};
-    r.bytes = x + c + d + dn + l + k;
+    r.bytes = x + c + d + dn + s + l + k;
     if (!p) return r;
     r.x = (float*) p;
     r.coef = (float*) (p += x);
     r.cand = (int32_t*) (p += c);
     r.cand_n = (int32_t*) (p += d);
-    r.lat = p += dn;
+    r.sel = s ? (int32_t*) (p + dn) : nullptr;
+    r.lat = p += dn + s;
     r.key = p += l;
     return r;
 }
@@ -174,7 +177,7 @@ bool Session::net_step_take(int T, int64_t pos) {
     const size_t n = (size_t) g_.n_embd;
     DS_CUDA(cudaMemcpyAsync(x_, r.x, (size_t) T * kHcMult * n * sizeof(float), cudaMemcpyHostToDevice, stream_));
     DS_CUDA(cudaMemcpyAsync(coef_f_[(m_.layer_lo() - 1) & 1], r.coef, (size_t) T * kHcCoef * sizeof(float), cudaMemcpyHostToDevice, stream_));
-    if (!ops_->cut_cands(false, 0, T, r.cand, r.cand_n, false, stream_) || !ops_->cut_rows(pos, T, r.lat, r.key, false, stream_))
+    if (!ops_->cut_cands(false, 0, T, r.cand, r.cand_n, r.sel, false, stream_) || !ops_->cut_rows(pos, T, r.lat, r.key, false, stream_))
         return fail("deepseek41: the front's rows did not reach the card");
     return true;
 }
@@ -259,7 +262,8 @@ bool Session::net_read(const int32_t* tokens, int64_t pos, const model::PrefillC
             for (int k = 0; k < h.n;) {
                 const int at = (int) h.a + k, row0 = at % cap, m = std::min(h.n - k, cap - row0);
                 if (!prefill_->take_rows(row0, m, r.x + (size_t) k * xb, r.coef + (size_t) k * kHcCoef, err)) return false;
-                if (!op_[0]->cut_cands(true, row0, m, r.cand + (size_t) k * kMaxCandBlocks, r.cand_n + k, false, stream_)) return bad("no batch is open");
+                if (!op_[0]->cut_cands(true, row0, m, r.cand + (size_t) k * kMaxCandBlocks, r.cand_n + k,
+                                       r.sel ? r.sel + (size_t) k * kTopK : nullptr, false, stream_)) return bad("no batch is open");
                 if (!landed()) return false;
                 k += m;
                 if (row0 + m == cap || at + m == (int) h.b)
@@ -335,7 +339,7 @@ bool Session::net_step_give(int T, int64_t pos) {
     const size_t n = (size_t) g_.n_embd;
     DS_CUDA(cudaMemcpyAsync(r.x, x_, (size_t) T * kHcMult * n * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     DS_CUDA(cudaMemcpyAsync(r.coef, coef_f_[(m_.layer_hi() - 1) & 1], (size_t) T * kHcCoef * sizeof(float), cudaMemcpyDeviceToHost, stream_));
-    if (!ops_->cut_cands(false, 0, T, r.cand, r.cand_n, true, stream_) || !ops_->cut_rows(pos, T, r.lat, r.key, true, stream_))
+    if (!ops_->cut_cands(false, 0, T, r.cand, r.cand_n, r.sel, true, stream_) || !ops_->cut_rows(pos, T, r.lat, r.key, true, stream_))
         return fail("deepseek41: the rows at the cut did not leave the card");
     DS_CUDA(core::window_sync::host_sync(stream_));
     net_reply({}, h_net_, r.bytes);
@@ -366,7 +370,7 @@ bool Session::net_chunk_give(const Prefill::CutRows& c, std::string& err) {
         const NetRows r = net_rows(h.n);
         if (cudaMemcpyAsync(r.x, c.x + (size_t) k * xr, (size_t) h.n * xr * sizeof(float), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
             cudaMemcpyAsync(r.coef, c.coef + (size_t) k * kHcCoef, (size_t) h.n * kHcCoef * sizeof(float), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-            !op_[0]->cut_cands(true, k, h.n, r.cand, r.cand_n, true, stream_)) {
+            !op_[0]->cut_cands(true, k, h.n, r.cand, r.cand_n, r.sel, true, stream_)) {
             err = "deepseek41: the rows at the cut did not leave the card";
             return false;
         }
