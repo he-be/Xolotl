@@ -520,7 +520,7 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
     if not meta.get("license", {}).get("text"):
         bad("meta.license has no text")
     eng = meta.get("engram")
-    if eng and eng["bytes"] != m.section(eng["section"])[1]:
+    if eng and "section" in eng and eng["bytes"] != m.section(eng["section"])[1]:
         bad(f"meta.engram says {eng['bytes']} bytes, section {eng['section']} is {m.section(eng['section'])[1]}")
 
     print(f"verify: {'OK' if not problems else str(len(problems)) + ' problems'} in {time.time() - t0:.0f} s")
