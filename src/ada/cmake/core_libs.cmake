@@ -69,6 +69,10 @@ if(PEER_AMPERE)
   list(APPEND XOLOTL_PEER_ARCH_FLAGS "--generate-code=arch=compute_86,code=sm_86")
   list(APPEND XOLOTL_PEER_ARCH_FLAGS "--generate-code=arch=compute_80,code=sm_80")
 endif()
+if(PEER_VOLTA)   # Tesla V100 as the second card: needs CUDA 12.x (13 dropped sm_70)
+  add_compile_definitions(XOLOTL_PEER_VOLTA=1)
+  list(APPEND XOLOTL_PEER_ARCH_FLAGS "--generate-code=arch=compute_70,code=sm_70")
+endif()
 if(XOLOTL_PEER_ARCH_FLAGS)
   set_source_files_properties(
     src/core/device.cu

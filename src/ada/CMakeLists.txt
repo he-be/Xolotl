@@ -33,6 +33,7 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
+option(PEER_VOLTA "Compile peer kernels for sm_70 (Volta, V100); needs a CUDA 12.x toolkit" OFF)
 option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
 option(XOLOTL_DIRECT "Linux: the cards reach each other's memory without a stop in RAM (kernel/xolotl-direct, docs/XOLOTL_DIRECT.md)" OFF)
 set(XOLOTL_DIRECT_NVSRC "" CACHE PATH "NVIDIA open-gpu-kernel-modules checkout of the installed driver's version (XOLOTL_DIRECT)")

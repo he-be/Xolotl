@@ -338,7 +338,7 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
             }
     }
 }
-#else
+#elif XOLOTL_CUDA_CC >= 89
 constexpr int BT = 64, BR = 128, BK = 64, ST = 2;
 constexpr int WT = 2, WR = 2, NT = WT * WR * 32;
 constexpr int WTOK = BT / WT, WROW = BR / WR;
@@ -700,7 +700,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         gemm_kernel<false><<<(unsigned) (tiles * p.tok_tiles), NT, SMEM, (cudaStream_t) stream>>>(p);
     ck("gemm");
 }
-#else
+#elif XOLOTL_CUDA_CC >= 89
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
     if (rows <= 0 || nseg < 1) return;
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
@@ -733,6 +733,12 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     else
         gemm_kernel_ada<false><<<(unsigned) (tiles * p.tok_tiles), NT, 0, (cudaStream_t) stream>>>(p);
     ck("gemm");
+}
+#else
+void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
+    (void) seg; (void) nseg; (void) w_cols; (void) act; (void) rows; (void) epi; (void) stream;
+    xolotl::log::error("xolotl", "prefill fp8 requires sm_89 or higher");
+    std::exit(1);
 }
 #endif
 

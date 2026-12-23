@@ -6,6 +6,7 @@
 #pragma once
 
 #include "xolotl/core/cuda_cc.hpp"
+#include <cuda_fp8.h>
 #include "xolotl/log.hpp"
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -115,6 +116,15 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+// Two E4M3 codes (the low 16 bits) widened exactly to a bf16 pair: both formats represent every E4M3
+// value exactly (the software cvt intrinsic has a pre-Ada fallback path).
+__device__ __forceinline__ unsigned fp8x2_to_bf16x2(unsigned w) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
+    return *reinterpret_cast<const unsigned*>(&b);
+}
+
 // On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
 // UE8M0 0x7f is exactly 1: preserve the raw E4M3 dot product and keep the callers'
 // existing row scales in FP32 after the MMA. No operand repacking is needed.
@@ -137,8 +147,17 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
-    (void) c0; (void) c1; (void) c2; (void) c3;
-    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+    // pre-Ada (sm_80/86): E4M3 widens exactly to BF16, so two k16 bf16 MMAs give the same products with
+    // fp32 accumulation (the mma_e4m3_f32 pattern of kernels/cuda/mx_mma.cuh). The zero fragments pass
+    // through as zeros.
+    const unsigned a[4] = {a0, a1, a2, a3};
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const unsigned lo = a[2 * k], hi = a[2 * k + 1], b = k ? b1 : b0;
+        const unsigned h0 = fp8x2_to_bf16x2(lo), h1 = fp8x2_to_bf16x2(hi);
+        const unsigned h2 = fp8x2_to_bf16x2(lo >> 16), h3 = fp8x2_to_bf16x2(hi >> 16);
+        mma_bf16(c0, c1, c2, c3, h0, h1, h2, h3, fp8x2_to_bf16x2(b), fp8x2_to_bf16x2(b >> 16));
+    }
 #endif
 }
 

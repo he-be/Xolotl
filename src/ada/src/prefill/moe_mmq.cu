@@ -280,7 +280,14 @@ int64_t q8_blocks(int64_t cols) { return pad512(cols) / (4 * QK8_1); }
 
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream) {
     if (rows <= 0) return;
-    if (t == kMxfp8) return mxfp8::quantize_rows(x, ids, rows, cols, ld, xq, stream);
+    if (t == kMxfp8) {
+#if XOLOTL_CUDA_CC >= 89
+        return mxfp8::quantize_rows(x, ids, rows, cols, ld, xq, stream);
+#else
+        xolotl::log::error("xolotl", "prefill mmq: MXFP8 quantize needs sm_89+");
+        std::exit(1);
+#endif
+    }
     quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
                            (cudaStream_t) stream);
     ck(cudaGetLastError(), "quantize");
@@ -346,7 +353,12 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
             xolotl::log::error("xolotl", "prefill mmq: an MXFP8 down product takes the plain clamped SwiGLU");
             std::exit(1);
         }
+#if XOLOTL_CUDA_CC >= 89
         return mxfp8::swiglu_clamped_quantize(gate, up, rows, n_ff, limit, xq, stream);
+#else
+        xolotl::log::error("xolotl", "prefill mmq: MXFP8 needs sm_89+");
+        std::exit(1);
+#endif
     }
     const ClampedTails t = tails ? *tails : ClampedTails{};
     if (exact_exp) {

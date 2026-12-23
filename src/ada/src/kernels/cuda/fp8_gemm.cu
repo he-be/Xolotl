@@ -6,6 +6,14 @@
 
 #include <cuda.h>
 
+#if XOLOTL_CUDA_CC >= 80 && XOLOTL_CUDA_CC < 89
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_fp16.h>
+#include <mutex>
+#endif
+
 #include <type_traits>
 
 namespace xolotl::kernels {
@@ -143,7 +151,7 @@ void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     } else
         launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
 }
-#else
+#elif XOLOTL_CUDA_CC >= 89
 constexpr int kAdaBt = 64, kAdaBr = 128, kAdaBk = 64, kAdaSt = 2;
 constexpr int kAdaWt = 2, kAdaWr = 2, kAdaNt = kAdaWt * kAdaWr * 32;
 constexpr int kAdaWtok = kAdaBt / kAdaWt, kAdaWrow = kAdaBr / kAdaWr;
@@ -334,7 +342,118 @@ void launch_ada_gemm(const Fp8A8Gemm& g, void* y, cudaStream_t s, const float* b
     fp8_a8_gemm_ada_kernel<Mode><<<tok_tiles * row_tiles, kAdaNt, 0, s>>>(args);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
 }
-#endif  // XOLOTL_CUDA_CC >= 120
+#endif  // XOLOTL_CUDA_CC >= 120 / 89
+
+#if XOLOTL_CUDA_CC >= 80 && XOLOTL_CUDA_CC < 89
+// ---- pre-Ada fallback: bake the row scales into BF16 dequantized operands and run the BF16 tensor-core GEMM ----
+// E4M3 widens exactly to BF16, so cuBLAS bf16 with fp32 accumulation gives the same products as the fp8 tensor
+// cores would.  The workspace is preallocated so the calls are graph-capture safe.
+
+__global__ __launch_bounds__(256) void a8_dequant_x_kernel(const std::uint8_t* __restrict__ codes,
+                                                           const float* __restrict__ scales, int k,
+                                                           std::uint16_t* __restrict__ out) {
+    const std::int64_t token = blockIdx.x;
+    const float s = scales[token];
+    const std::uint16_t* __restrict__ src = reinterpret_cast<const std::uint16_t*>(codes + token * k);
+    std::uint32_t* __restrict__ dst = reinterpret_cast<std::uint32_t*>(out + token * k);
+    for (int pair = threadIdx.x; pair < k / 2; pair += blockDim.x) {
+        const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) src[pair], __NV_E4M3);
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+        const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * s, f.y * s);
+        dst[pair] = *reinterpret_cast<const std::uint32_t*>(&b);
+    }
+}
+
+__global__ __launch_bounds__(256) void a8_dequant_w_kernel(const std::uint8_t* __restrict__ codes,
+                                                           const std::uint16_t* __restrict__ scales, int k,
+                                                           std::uint16_t* __restrict__ out) {
+    const std::int64_t row = blockIdx.x;
+    const float s = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(scales + row));
+    const std::uint16_t* __restrict__ src = reinterpret_cast<const std::uint16_t*>(codes + row * k);
+    std::uint32_t* __restrict__ dst = reinterpret_cast<std::uint32_t*>(out + row * k);
+    for (int pair = threadIdx.x; pair < k / 2; pair += blockDim.x) {
+        const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) src[pair], __NV_E4M3);
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+        const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * s, f.y * s);
+        dst[pair] = *reinterpret_cast<const std::uint32_t*>(&b);
+    }
+}
+
+__global__ __launch_bounds__(256) void a8_swiglu_kernel(const float* __restrict__ prod, std::uint16_t* __restrict__ y,
+                                                        std::int64_t width, std::int64_t n) {
+    for (std::int64_t i = (std::int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (std::int64_t) gridDim.x * blockDim.x) {
+        const std::int64_t t = i / width, j = i - t * width;
+        const std::int64_t base = t * 2 * width;
+        const float g = prod[base + j], u = prod[base + width + j];
+        const __nv_bfloat16 b = __float2bfloat16(g / (1.0f + __expf(-g)) * u);
+        y[i] = *reinterpret_cast<const std::uint16_t*>(&b);
+    }
+}
+
+__global__ __launch_bounds__(256) void a8_shared_down_kernel(const float* __restrict__ prod, const float* __restrict__ beta,
+                                                             const float* __restrict__ routed, float* __restrict__ y,
+                                                             std::int64_t cols, std::int64_t n) {
+    for (std::int64_t i = (std::int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (std::int64_t) gridDim.x * blockDim.x) {
+        const std::int64_t t = i / cols;
+        y[i] = (routed ? routed[i] : 0.0f) + beta[t] * prod[i];  // y may equal routed: elementwise read then write
+    }
+}
+
+struct A8GemmState {
+    cublasHandle_t handle = nullptr;
+    void* workspace = nullptr;
+    std::mutex mutex;
+    ~A8GemmState() {
+        if (handle) cublasDestroy(handle);
+        if (workspace) cudaFree(workspace);
+    }
+};
+A8GemmState& a8_state() {
+    static A8GemmState s;
+    if (s.handle == nullptr) {
+        const std::lock_guard<std::mutex> init_lock(s.mutex);
+        if (s.handle == nullptr) {
+            if (cublasCreate(&s.handle) != CUBLAS_STATUS_SUCCESS ||
+                cudaMalloc(&s.workspace, 8u << 20) != cudaSuccess ||
+                cublasSetWorkspace(s.handle, s.workspace, 8u << 20) != CUBLAS_STATUS_SUCCESS) {
+                xolotl::log::error("xolotl", "fp8 gemm: cuBLAS init failed");
+                std::abort();
+            }
+        }
+    }
+    return s;
+}
+
+// y[t][r] = (x[t] . w[r]) with the scales baked into the bf16 operands; bf16_out: BF16 y, else FP32 y
+void a8_gemm_cublas(const Fp8A8Gemm& g, void* y, cudaStream_t s, bool bf16_out) {
+    std::uint16_t *xb = nullptr, *wb = nullptr;
+    if (cudaMallocAsync(&xb, (std::size_t) g.tokens * g.k * 2, s) != cudaSuccess ||
+        cudaMallocAsync(&wb, (std::size_t) g.rows * g.k * 2, s) != cudaSuccess) {
+        xolotl::log::error("xolotl", "fp8 gemm: dequant buffers failed (tokens %d, rows %d, k %d)", g.tokens, g.rows, g.k);
+        std::abort();
+    }
+    a8_dequant_x_kernel<<<(unsigned) g.tokens, 256, 0, s>>>(g.x, g.x_scales, g.k, xb);
+    a8_dequant_w_kernel<<<(unsigned) g.rows, 256, 0, s>>>(g.w, g.w_scales, g.k, wb);
+    {
+        A8GemmState& st = a8_state();
+        const std::lock_guard<std::mutex> lock(st.mutex);
+        cublasSetStream(st.handle, s);
+        const float alpha = 1.0f, beta = 0.0f;
+        const cublasStatus_t rc =
+            cublasGemmEx(st.handle, CUBLAS_OP_T, CUBLAS_OP_N, g.rows, g.tokens, g.k, &alpha, wb, CUDA_R_16BF, g.k, xb,
+                         CUDA_R_16BF, g.k, &beta, y, bf16_out ? CUDA_R_16BF : CUDA_R_32F, g.rows, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT);
+        if (rc != CUBLAS_STATUS_SUCCESS) {
+            xolotl::log::error("xolotl", "fp8 gemm: cuBLAS bf16 fallback failed (%d)", (int) rc);
+            std::abort();
+        }
+    }
+    cudaFreeAsync(xb, s);
+    cudaFreeAsync(wb, s);
+}
+#endif  // XOLOTL_CUDA_CC >= 80 && XOLOTL_CUDA_CC < 89
 }  // namespace
 
 void fp8_a8_quantize_bf16(const std::uint16_t* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
@@ -352,8 +471,14 @@ void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
     check(g);
 #if XOLOTL_CUDA_CC >= 120
     gemm(g, LinearBf16Output{reinterpret_cast<__nv_bfloat16*>(y), g.rows}, (cudaStream_t) stream);
-#else
+#elif XOLOTL_CUDA_CC >= 89
     launch_ada_gemm<AdaFp8Mode::BF16>(g, y, (cudaStream_t) stream);
+#elif XOLOTL_CUDA_CC >= 80
+    a8_gemm_cublas(g, y, (cudaStream_t) stream, true);
+#else
+    (void) g; (void) y; (void) stream;
+    xolotl::log::error("xolotl", "fp8_a8_gemm requires sm_80 or higher");
+    std::abort();
 #endif
 }
 
@@ -361,8 +486,14 @@ void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
     check(g);
 #if XOLOTL_CUDA_CC >= 120
     gemm(g, LinearF32Output{y, g.rows}, (cudaStream_t) stream);
-#else
+#elif XOLOTL_CUDA_CC >= 89
     launch_ada_gemm<AdaFp8Mode::F32>(g, y, (cudaStream_t) stream);
+#elif XOLOTL_CUDA_CC >= 80
+    a8_gemm_cublas(g, y, (cudaStream_t) stream, false);
+#else
+    (void) g; (void) y; (void) stream;
+    xolotl::log::error("xolotl", "fp8_a8_gemm requires sm_80 or higher");
+    std::abort();
 #endif
 }
 
@@ -389,8 +520,26 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
         launch.template operator()<Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>>();
     else
         launch.template operator()<Fp8A8TmaMmaSchedule<128, 128, 128, 4, 4, 2, 1>>();
-#else
+#elif XOLOTL_CUDA_CC >= 89
     launch_ada_gemm<AdaFp8Mode::SwiGlu>(g, y, (cudaStream_t) stream_);
+#elif XOLOTL_CUDA_CC >= 80
+    {
+        const cudaStream_t s = (cudaStream_t) stream_;
+        const std::int64_t width = g.rows / 2;
+        const std::int64_t n = (std::int64_t) g.tokens * width;
+        float* prod = nullptr;
+        if (cudaMallocAsync(&prod, (std::size_t) g.tokens * g.rows * 4, s) != cudaSuccess) {
+            xolotl::log::error("xolotl", "fp8 gemm: swiglu product buffer failed (tokens %d, rows %d)", g.tokens, g.rows);
+            std::abort();
+        }
+        a8_gemm_cublas(g, prod, s, false);
+        a8_swiglu_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(prod, y, width, n);
+        cudaFreeAsync(prod, s);
+    }
+#else
+    (void) g; (void) y; (void) stream_;
+    xolotl::log::error("xolotl", "fp8_a8_gemm requires sm_80 or higher");
+    std::abort();
 #endif
 }
 
@@ -410,8 +559,26 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
         using S = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>;
         launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
     }
-#else
+#elif XOLOTL_CUDA_CC >= 89
     launch_ada_gemm<AdaFp8Mode::SharedDown>(g, y, (cudaStream_t) stream_, beta, routed);
+#elif XOLOTL_CUDA_CC >= 80
+    {
+        const cudaStream_t s = (cudaStream_t) stream_;
+        const std::int64_t n = (std::int64_t) g.tokens * g.rows;
+        float* prod = nullptr;
+        if (cudaMallocAsync(&prod, (std::size_t) n * 4, s) != cudaSuccess) {
+            xolotl::log::error("xolotl", "fp8 gemm: shared down product buffer failed (tokens %d, rows %d)", g.tokens,
+                         g.rows);
+            std::abort();
+        }
+        a8_gemm_cublas(g, prod, s, false);
+        a8_shared_down_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(prod, beta, routed, y, g.rows, n);
+        cudaFreeAsync(prod, s);
+    }
+#else
+    (void) g; (void) y; (void) stream_; (void) beta; (void) routed;
+    xolotl::log::error("xolotl", "fp8_a8_gemm requires sm_80 or higher");
+    std::abort();
 #endif
 }
 

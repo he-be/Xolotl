@@ -298,6 +298,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         // the build flag that would cover this card as a peer, if one would
         const std::string flag = (g.cc_major == 8 && g.cc_minor == 9) ? "-DPEER_ADA=ON"
                                : (g.cc_major == 8 && (g.cc_minor == 6 || g.cc_minor == 0)) ? "-DPEER_AMPERE=ON"
+                               : (g.cc_major == 7 && g.cc_minor == 0) ? "-DPEER_VOLTA=ON"
                                                                                            : std::string();
         if (mode == GpuMode::Peer) {
             if (!gpu_peer_supported(g))
