@@ -247,6 +247,9 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
     # own section is truncation.
     copied = frozenset(meta.get("sections_from", {}).get("copied", ()))
     own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
+    # --engram: the tables stay in files of their own, which meta.engram.files names; the model's shard may stop short.
+    outside = frozenset(arch.own_sections) if (meta.get("engram") or {}).get("files") else frozenset()
+    own |= outside
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
     arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
@@ -326,7 +329,7 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
-    missing = [n for n in src.where if n not in where]
+    missing = [n for n in src.where if n not in where and n not in outside]
     if missing:
         bad(f"{len(missing)} source tensors are nowhere in the pack: {missing[:6]}")
 
