@@ -132,7 +132,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     ra.k = g_.n_used;
     ra.weight_scale = g_.weight_scale;
     if (lossy_) {   // a decode window with the lossy routing flags: the experts the GPUs hold
-        ra.held = lossy_->held_tabs(il);
+        ra.held = lossy_->held_tabs(il - m_.tier_lo(m_.card_of(il)));   // a tier counts its own layers
         ra.prior = lossy_->route_prior();
     }
 
@@ -220,6 +220,7 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
     const int wmax = can_win ? kMaxWindow : 1;
     for (int i = 0; i < n;) {
         const int w = std::min(wmax, n - i);
+        net_kind_ = i == 0 ? kNetPromptStart : kNetPrompt;
         if (!step(tokens + i, w, pos + i, false, nullptr, nullptr, err)) return false;
         i += w;
         if (progress) progress(i);
@@ -288,6 +289,9 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
         if (drafter_) drafter_->reset(dwin_);
     }
+    const int lo = m_.layer_lo(), hi = m_.layer_hi();   // this machine's layers
+    const bool back = m_.net_back();
+    if (back && !net_step_send(tokens, T, pos)) return false;   // the front runs its layers while this window is staged
     // Issue the first Engram layer's SSD reads immediately at window entry (before stage_token and embedding upload)
     // so they overlap both window setup and layer 0; defer later Engram layers until after the first Engram layer's
     // head launches so they never contend with it on the SSD queue.
@@ -315,13 +319,13 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     fused_ = graphs;
 
     // Upload 1x embeddings to cur_; layer 0 broadcasts cur_ -> x_ (four streams) on device in parallel with rms_norm.
-    for (int t = from; t < T; ++t) {
+    for (int t = back ? T : from; t < T; ++t) {
         float* row = h_emb_ + (size_t) t * n;
         std::string e;
         if (!m_.embedding_row(tokens[t], row, e)) return fail(e);
     }
-    DS_CUDA(cudaMemcpyAsync(cur_, h_emb_, n * T * sizeof(float), cudaMemcpyHostToDevice, stream_));
-    if (need_x0()) broadcast_streams(cur_, x_, T, (int) n, stream_);
+    if (!back) DS_CUDA(cudaMemcpyAsync(cur_, h_emb_, n * T * sizeof(float), cudaMemcpyHostToDevice, stream_));
+    if (!back && need_x0()) broadcast_streams(cur_, x_, T, (int) n, stream_);
     hist_.resize((size_t) pos);   // a position before the end drops the rejected rows of a window
     hist_.insert(hist_.end(), tokens, tokens + T);
     kv_valid_ = (int64_t) hist_.size();
@@ -341,7 +345,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     const auto engram_rows = [&](size_t k) { return engram_rows_of(k, T, err); };
     const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(il, T, s, erow_d_[k], eq8_[k], ekv_[k]); };
 
-    for (int il = 0; il < g_.n_layers; ++il) {
+    if (back && !net_step_take(T, pos)) return false;   // the rows at the cut
+    for (int il = lo; il < hi; ++il) {
         const int card_run = m_.card_of(il);   // the card current runs this layer
         if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
             if (tail_pending) {
@@ -389,13 +394,13 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         if (!graphs) {
             if (!enqueue_head(il, pos, token, st, false)) return false;
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
-            if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
+            if (il == lo || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
             if (!run_head(il, pos, token, tail_pending, T)) return false;
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
-            if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
+            if (il == lo || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             tail_pending = true;
             if (drafter_ && il == feat_last_) {   // every target row of the window is in the drafter's rows: their latents are made beside it
                 // a drafter on the first card reads no cross there: card 1's taps cross here instead, behind the
@@ -469,7 +474,12 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (deferred_eng < en.layers.size() && !def_eng.ran && !run_deferred(&def_eng)) return fail(err);
         }
     }
-    if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
+    if (tail_pending && !run_tail(hi - 1, pos, T)) return false;
+    if (m_.net_front()) {
+        if (!net_step_give(T, pos)) return false;
+        ops_->end_window();
+        return true;
+    }
     if (!want_out && !next && !logits_out) {
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));

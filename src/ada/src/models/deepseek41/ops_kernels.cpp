@@ -50,6 +50,12 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     st_sc_.assign((size_t) nl, nullptr);
     cws_l_.assign((size_t) nl, nullptr);
     for (int il = 0; il < nl; ++il) {
+        if (il == m_.mirror_layer()) {   // a net split's copy of the front's last cache: its rows alone
+            const int64_t cap = (int64_t) ctx_ / g_.compress_ratio[(size_t) il] + 1;
+            comp_kv_[il] = static_cast<uint8_t*>(pk_[il].add(lat_b_, cap, err));
+            comp_ik_[il] = comp_kv_[il] ? static_cast<uint8_t*>(pk_[il].add(idx_b_, cap, err)) : nullptr;
+            if (!comp_ik_[il]) return false;
+        }
         if (m_.card_of(il) != card_) continue;   // a card allocates only the layers it runs (and its streams above)
         // the ring and the compressor's state live with the conversation (fixed regions of the pool)
         ring_[il] = carve((uint64_t) kWindowSlots * win_row_bytes(fmt_));
@@ -402,7 +408,7 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
     const uint64_t lat_b = ctxp::latent_row_bytes(cache_format()), idx_b = ctxp::index_row_bytes(cache_format());
     std::vector<int> ratios;   // the card's kv-source layers: their caches' rows over the whole context
     for (int il = 0; il < g.n_layers; ++il)
-        if (card_of(il) == card && g.compress_ratio[(size_t) il] && kv_source(il) == il) ratios.push_back(g.compress_ratio[(size_t) il]);
+        if (keeps_cache(il, card)) ratios.push_back(g.compress_ratio[(size_t) il]);
     const int64_t ctx = context();
     core::KvFloorShape s;
     s.label = cards() > 1 ? "CUDA" + std::to_string(card_device(card)) : std::string();
@@ -453,6 +459,34 @@ bool KernelOps::stage_positions(int64_t pos0, int T, void* stream) {
     staged_pos_ = pos0;
     staged_T_ = T;
     return true;
+}
+
+bool KernelOps::cut_rows(int64_t pos, int n, uint8_t* latents, uint8_t* keys, bool out, void* stream) {
+    const size_t il = (size_t) ctxp::kSplitCuts[std::size(ctxp::kSplitCuts) - 1];
+    if (g_.compress_ratio[il] != 1 || !comp_kv_[il] || !comp_ik_[il]) return false;
+    const auto st = (cudaStream_t) stream;
+    uint8_t *kv = comp_kv_[il] + (uint64_t) pos * lat_b_, *ik = comp_ik_[il] + (uint64_t) pos * idx_b_;
+    const size_t kb = (size_t) n * lat_b_, ib = (size_t) n * idx_b_;
+    if (out) return cudaMemcpyAsync(latents, kv, kb, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                    cudaMemcpyAsync(keys, ik, ib, cudaMemcpyDeviceToHost, st) == cudaSuccess;
+    return cudaMemcpyAsync(kv, latents, kb, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+           cudaMemcpyAsync(ik, keys, ib, cudaMemcpyHostToDevice, st) == cudaSuccess;
+}
+
+bool KernelOps::cut_cands(bool batch, int row0, int n, int32_t* cand, int32_t* cand_n, bool out, void* stream) {
+    int32_t *c = cand_, *cn = cand_n_;
+    if (batch) {
+        if (!batch_) return false;
+        batch_->candidates(c, cn);
+    }
+    c += (size_t) row0 * kMaxCandBlocks;
+    cn += row0;
+    const auto st = (cudaStream_t) stream;
+    const size_t cb = (size_t) n * kMaxCandBlocks * sizeof(int32_t), nb = (size_t) n * sizeof(int32_t);
+    if (out) return cudaMemcpyAsync(cand, c, cb, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                    cudaMemcpyAsync(cand_n, cn, nb, cudaMemcpyDeviceToHost, st) == cudaSuccess;
+    return cudaMemcpyAsync(c, cand, cb, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+           cudaMemcpyAsync(cn, cand_n, nb, cudaMemcpyHostToDevice, st) == cudaSuccess;
 }
 
 bool KernelOps::attention(int il, int64_t pos, int32_t token, const float* x, float* out, void* stream,

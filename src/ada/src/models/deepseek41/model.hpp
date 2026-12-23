@@ -18,11 +18,14 @@
 #include "xolotl/models/deepseek41/vision.hpp"
 #include "xolotl/vision/mmproj.hpp"
 #include "models/deepseek41/card_window.hpp"
+#include "models/deepseek41/net_split.hpp"
+#include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
 #include <array>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
@@ -159,7 +162,23 @@ public:
     /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.
     int cards() const { return cut_ > 0 ? 2 : 1; }
     /// The card that runs layer `l` and owns its caches (0 with one card).
-    int card_of(int l) const { return cut_ > 0 && l >= cut_ ? 1 : 0; }
+    /// A layer the other machine of a net split runs: -1.
+    int card_of(int l) const {
+        if (net_ != net::Role::None) return l >= layer_lo() && l < layer_hi() ? 0 : -1;
+        return cut_ > 0 && l >= cut_ ? 1 : 0;
+    }
+    /// The layers this machine runs: every one without a net split (net_split.hpp).
+    int layer_lo() const { return net_ == net::Role::Back ? net_cut_ : 0; }
+    int layer_hi() const { return net_ == net::Role::Front ? net_cut_ : pack_.geo.n_layers; }
+    bool net_front() const { return net_ == net::Role::Front; }
+    bool net_back() const { return net_ == net::Role::Back; }
+    /// The back machine keeps a copy of the last kv-source layer's compressed rows, which its layers read; else -1.
+    int mirror_layer() const { return net_back() ? ctxp::kSplitCuts[std::size(ctxp::kSplitCuts) - 1] : -1; }
+    /// Card `card` keeps layer `il`'s compressed caches: a kv-source layer it runs, or the copy of one.
+    bool keeps_cache(int il, int card) const {
+        return ctxp::owns_cache(il, pack_.geo.compress_ratio[(size_t) il]) && (card_of(il) == card || (card == 0 && il == mirror_layer()));
+    }
+    net::Link& net_link() const { return net_link_; }
     /// The CUDA device card `card` runs on (the main device with one card, and with --diag-gpu-same for both).
     int card_device(int card) const { return card == 0 || second_ < 0 ? device_ : second_; }
     /// The layer card 1's part starts at (0: no split).
@@ -222,10 +241,16 @@ private:
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
 
+    /// Takes the net split of the environment: this machine's layers, and out of the pack what only the other one reads.
+    bool take_net(std::string& err);
+    std::vector<int> cache_ratios(int card) const;
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
     bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
 
     core::LoadPlan* planning_ = nullptr;
+    net::Role net_ = net::Role::None;         ///< this machine's part of a net split
+    int net_cut_ = 0;                         ///< the first layer the back machine runs
+    mutable net::Link net_link_;
     CacheFormat cache_format_ = CacheFormat::Fp8;
     Pack pack_;
     model::ModelDesc desc_;

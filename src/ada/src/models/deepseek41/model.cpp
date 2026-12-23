@@ -150,6 +150,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = model::pack_json::tensor_layer(name);
+        if (tl >= 0 ? card_of(tl) < 0 : net_front()) continue;   // the other machine of a net split reads it
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         core::OnDevice here(d.device);
         if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
@@ -201,7 +202,7 @@ bool DsModel::load_ablation(const std::string& file, std::string& err) {
     abl_.assign((size_t) g.n_layers, {});
     for (int l = 0; l < g.n_layers; ++l) {
         const kernels::AblFile::Layer& L = af.layers[(size_t) l];
-        if (L.k == 0) continue;
+        if (L.k == 0 || card_of(l) < 0) continue;
         core::OnDevice here(card_device(card_of(l)));
         void* q = nullptr;
         if (cudaMalloc(&q, L.q.size() * 4) != cudaSuccess || cudaMemcpy(q, L.q.data(), L.q.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -223,26 +224,52 @@ static std::vector<int> cache_ratios(const Geometry& g) {
     return ratios;
 }
 
-uint64_t DsModel::context_bytes() const { return ctxp::context_bytes(context(), cache_ratios(pack_.geo), cache_format_); }
+// The compression ratios of the caches card `card` keeps.
+std::vector<int> DsModel::cache_ratios(int card) const {
+    std::vector<int> ratios;
+    for (int il = 0; il < pack_.geo.n_layers; ++il)
+        if (keeps_cache(il, card)) ratios.push_back(pack_.geo.compress_ratio[(size_t) il]);
+    return ratios;
+}
+
+bool DsModel::take_net(std::string& err) {
+    const net::Config& c = net::config();
+    net_ = net::Role::None;
+    if (c.role == net::Role::None) return true;
+    if (c.error.empty() && c.cut < pack_.geo.n_layers) {
+        net_ = c.role;
+        net_cut_ = c.cut;
+        tier_lo_ = {layer_lo(), 0};
+        tier_n_ = {layer_hi() - layer_lo(), 0};
+        if (net_front()) {   // the head, the drafter and the pictures are the back's
+            pack_.dspark = {};
+            pack_.vision = {};
+            tiers_.draft = false;
+        } else {             // the Engram is the front's: no layer, no column
+            pack_.engram = {};
+            pack_.engram.hash.n_gram = 1;
+            pack_.engram.hash.n_head = 0;
+        }
+        return true;
+    }
+    err = c.error.empty() ? "XOLOTL_NET_CUT is past the model's layers" : c.error;
+    return false;
+}
+
+uint64_t DsModel::context_bytes() const {
+    return ctxp::context_bytes(context(), net_ != net::Role::None ? cache_ratios(0) : deepseek41::cache_ratios(pack_.geo), cache_format_);
+}
 
 uint64_t DsModel::context_bytes(int card) const {
-    const Geometry& g = pack_.geo;
-    std::vector<int> ratios;
-    for (int il = 0; il < g.n_layers; ++il)
-        if (card_of(il) == card && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
-    return ctxp::context_bytes(context(), ratios, cache_format_);
+    return ctxp::context_bytes(context(), cache_ratios(card), cache_format_);
 }
 
 int64_t DsModel::keep_positions(int64_t backed) const {
-    return prefillp::keep_positions(backed, cache_ratios(pack_.geo), cache_format_);
+    return prefillp::keep_positions(backed, net_ != net::Role::None ? cache_ratios(0) : deepseek41::cache_ratios(pack_.geo), cache_format_);
 }
 
 int64_t DsModel::keep_positions(int64_t backed, int card) const {
-    const Geometry& g = pack_.geo;
-    std::vector<int> ratios;
-    for (int il = 0; il < g.n_layers; ++il)
-        if (card_of(il) == card && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
-    return prefillp::keep_positions(backed, ratios, cache_format_);
+    return prefillp::keep_positions(backed, cache_ratios(card), cache_format_);
 }
 
 core::ExpertTierSpec DsModel::tier_spec(int card) const {
@@ -310,7 +337,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.pool_affinity_given = tiers_.pool_affinity_given;
     // the profile ranks the 40 layers; a split card's tier holds a slice of them and takes its slice of the ranking
     s.expert_profile = tiers_.expert_profile;
-    if (cards() > 1) {
+    if (cards() > 1 || net_ != net::Role::None) {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
     }
@@ -404,7 +431,8 @@ prefillp::Dims DsModel::prompt_dims() const {
     auto is_stq_or_exl3 = [](int t) {
         return xolotl::kernels::cpu::exl3_supported(t) || xolotl::kernels::cpu::stq_pair_supported(t);
     };
-    for (const ExpertLayer& e : pack_.experts) {
+    for (int l = layer_lo(); l < layer_hi(); ++l) {
+        const ExpertLayer& e = pack_.experts[(size_t) l];
         d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
         if (is_stq_or_exl3(e.gu_type) || is_stq_or_exl3(e.d_type)) has_stq = true;
         for (int t : e.expert_gu_type)
@@ -430,9 +458,7 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
     if (cards() == 2 && !gpus_.diag_same) {
         int64_t least = 0;
         for (int c = 0; c < 2; ++c) {
-            std::vector<int> ratios;
-            for (int il = 0; il < g.n_layers; ++il)
-                if (card_of(il) == c && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
+            const std::vector<int> ratios = cache_ratios(c);
             core::OnDevice here(card_device(c));
             uint64_t free_b = 0, total_b = 0;
             std::string why;
@@ -450,7 +476,7 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
         }
         ctx_ = least;
     } else {
-        const std::vector<int> ratios = cache_ratios(g);
+        const std::vector<int> ratios = net_ != net::Role::None ? cache_ratios(0) : deepseek41::cache_ratios(g);
         uint64_t free_b = 0, total_b = 0;
         std::string why;
         if (!core::device_memory(-1, free_b, total_b, why)) {
@@ -470,7 +496,7 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
         return false;
     }
     const uint64_t full = context_bytes();
-    const uint64_t backed = ctxp::context_bytes(0, cache_ratios(g), cache_format_);
+    const uint64_t backed = ctxp::context_bytes(0, net_ != net::Role::None ? cache_ratios(0) : deepseek41::cache_ratios(g), cache_format_);
     context_room_ = full > backed ? full - backed : 0;
     core::LoadProgress::kv(core::LoadProgress::cuda(0), backed, ctx_);
     xolotl::log::info("xolotl deepseek41", "context %lld tokens (caches of a full context: %.2f GiB, --kv %s)%s%s%s", (long long) ctx_,
@@ -806,6 +832,12 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     split_spec_ = {};
     tier_lo_ = {0, 0};
     tier_n_ = {g.n_layers, g.n_layers};
+    if (!take_net(err)) return {model::Status::Error, "deepseek41: " + err};
+    if (net_ != net::Role::None) {
+        if (req.sessions > 1) return {model::Status::Error, "deepseek41: a net split runs one session (--max-running 1)"};
+        if (req.gpus.mode == program::GpuMode::Split) return {model::Status::Error, "deepseek41: a net split and --gpu-mode split do not combine"};
+        xolotl::log::info("xolotl deepseek41", "net split: this machine runs layers %d..%d", layer_lo(), layer_hi() - 1);
+    }
     // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
     req_ = &req;
     const bool split_ok = split_open(req.gpus, err);
@@ -973,6 +1005,7 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         const bool allow_owned = drafter_card_ != head_card() && can_fit_vhead(drafter_card_, (uint64_t) pb + (uint64_t) wsb);
         d->attach_vhead_proxy(allow_owned);
     }
+    if (net_ != net::Role::None && !net_start(*sessions.front(), err)) return {model::Status::Error, "deepseek41: " + err};
     return {};
 }
 

@@ -33,6 +33,8 @@ public:
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Only the compressor of a kv-source layer over T tokens: their compressed latents and index keys.
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
+    /// The chunk's candidate blocks [token][kMaxCandBlocks] and their counts, which a later index source reads (device).
+    virtual void candidates(int32_t*& cand, int32_t*& cand_n) = 0;
 };
 
 /// The workspaces of a batch of up to `max_tokens` tokens per call. They are a prompt's workspaces: opened and

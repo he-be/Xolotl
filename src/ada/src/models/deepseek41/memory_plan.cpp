@@ -49,6 +49,10 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     m.gpus_ = req.gpus;
     m.tier_lo_ = {0, 0};
     m.tier_n_ = {g.n_layers, g.n_layers};
+    if (!m.take_net(err)) {
+        p.reason = "deepseek41: " + err;
+        return;
+    }
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kDeepseek41Reserve.mib, 0);
     m.tiers_.vram_reserve_mib = reserve.mib;
     const int64_t want = ask.context > 0 ? ask.context : ctxp_default();

@@ -72,6 +72,7 @@ public:
         close_split_shares();
         finish_reads(ahead_);
         for (int il = 0; il < g_.n_layers && (size_t) il * 3 + 2 < ev_.size(); ++il) {
+            if (m_.card_of(il) < 0) continue;
             core::OnDevice here(dev_[(size_t) m_.card_of(il)]);
             for (int q = 0; q < 3; ++q)
                 if (ev_[(size_t) il * 3 + q]) cudaEventDestroy(ev_[(size_t) il * 3 + q]);
@@ -184,6 +185,7 @@ public:
         }
         ev_.assign((size_t) g_.n_layers * 3 + 1, nullptr);
         for (int il = 0; il < g_.n_layers; ++il) {
+            if (m_.card_of(il) < 0) continue;
             core::OnDevice here(dev_[(size_t) m_.card_of(il)]);
             for (int q = 0; q < 3; ++q)
                 if (cudaEventCreate(&ev_[(size_t) il * 3 + q]) != cudaSuccess) {
@@ -231,6 +233,34 @@ public:
         cut_ = 0;
         left_rows_ = false;
         return run_rows(nullptr, rows, n, pos0, hist, err, callbacks);
+    }
+    int capacity() const override { return cap_; }
+    bool take_rows(int row0, int n, const float* x, const float* coef, std::string& err) override {
+        core::OnDevice here(dev_[0]);
+        const size_t xr = (size_t) kHcMult * (size_t) g_.n_embd;
+        float* const c = cd_[0].coef_f[(m_.layer_lo() - 1) & 1];
+        if (row0 >= 0 && n > 0 && row0 + n <= cap_ &&
+            cudaMemcpyAsync(cd_[0].x + (size_t) row0 * xr, x, (size_t) n * xr * sizeof(float), cudaMemcpyHostToDevice, st_[0]) == cudaSuccess &&
+            cudaMemcpyAsync(c + (size_t) row0 * kHcCoef, coef, (size_t) n * kHcCoef * sizeof(float), cudaMemcpyHostToDevice, st_[0]) == cudaSuccess &&
+            cudaStreamSynchronize(st_[0]) == cudaSuccess)
+            return true;
+        err = "deepseek41: the front's rows did not reach the card";
+        return false;
+    }
+    bool run_taken(int T, int64_t pos0, bool image, std::string& err) override {
+        cut_ = 0;
+        left_rows_ = false;
+        err_.clear();
+        taken_ = true;
+        taken_image_ = image;
+        std::vector<int32_t> none;
+        const bool ok = chunk(nullptr, nullptr, T, pos0, 0, none, nullptr, 0, {});
+        taken_ = false;
+        if (!ok) {
+            sync_streams();
+            err = err_.empty() ? "deepseek41: prefill failed" : err_;
+        }
+        return ok;
     }
     void cancel_ahead() override {
         finish_reads(ahead_);
@@ -597,6 +627,7 @@ private:
     PromptHost* host_ = nullptr;   ///< the tier's: embedding and Engram pieces, the two Engram read sets
     int64_t cut_ = 0;   ///< positions before this one stop at skip_layer()'s compressor
     bool left_rows_ = false;
+    bool taken_ = false, taken_image_ = false;   ///< a net split's back runs rows the front gave (take_rows)
     static constexpr size_t kEngramThreads = 8;
 
     using Card = prefill_detail::Card;
@@ -678,7 +709,7 @@ private:
         } rollback{hist, hist_before, false};
 
         // embeddings, repeated into the four streams, kEmbedRows tokens at a time (the first layer is card 0's)
-        {
+        if (!taken_) {
             core::OnDevice here(dev_[0]);
             const int rows = prefillp::kEmbedRows;
             float* const emb = host_->embed.data();
@@ -696,7 +727,7 @@ private:
                 DS_CUDA(cudaStreamSynchronize(st_[0]));
             }
         }
-        hist.insert(hist.end(), tokens, tokens + T);
+        if (!taken_) hist.insert(hist.end(), tokens, tokens + T);
 
         // Engram rows for every Engram layer: this chunk's were requested a chunk ago, so their SSD reads overlapped it
         const EngramInfo& en = m_.pack().engram;
@@ -723,10 +754,11 @@ private:
         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
         const int yl = skip_layer();
         const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
-        const int n_run = cut == T ? yl + 1 : g_.n_layers;
+        const int lo = m_.layer_lo();   // the layers of this machine (every one without a net split)
+        const int n_run = std::min(cut == T ? yl + 1 : g_.n_layers, m_.layer_hi());
         {
-            std::vector<int> layer_tokens((size_t) (cut == T ? yl : g_.n_layers));
-            for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
+            std::vector<int> layer_tokens((size_t) (std::min(cut == T ? yl : g_.n_layers, m_.layer_hi()) - lo));
+            for (size_t i = 0; i < layer_tokens.size(); ++i) layer_tokens[i] = T - (yl > 0 && lo + (int) i >= yl ? cut : 0);
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
             if (cd_[0].ffn && n0 > 0)
@@ -762,7 +794,7 @@ private:
             held[c] = true;
             return true;
         };
-        float* pre_prev = nullptr;
+        float* pre_prev = taken_ ? cd_[0].coef_f[(lo - 1) & 1] : nullptr;
         HcArgs hca;
         hca.n_embd = (int) n;
         hca.rms_eps = 1e-20f;
@@ -784,7 +816,7 @@ private:
 
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
-        for (int il = 0; il < n_run; ++il) {
+        for (int il = lo; il < n_run; ++il) {
             core::progress_at("deepseek41 prefill: submitting layer", il, pos0);
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
@@ -849,7 +881,7 @@ private:
                 hc_pre_rms_norm(cd.x2 + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
                                 cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
                 // picture rows select experts with the image bias
-                const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
+                const float* bias = embd || (taken_ && taken_image_) ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = cd.normed + (size_t) r1 * n;
                 if (Tf >= 256 && n % 32 == 0) {
@@ -898,9 +930,14 @@ private:
             timing.wait += elapsed_ms(cd_[(size_t) c].wait_ev[2 * i], cd_[(size_t) c].wait_ev[2 * i + 1]);
         }
         if (chunk_done && !chunk_done(T, pos0, err)) return fail(err);
+        if (cut_out) {
+            const CutRows c{pos0, T, T - cut, cd_[0].x + (size_t) cut * kHcMult * n,
+                            cd_[0].coef_f[(m_.layer_hi() - 1) & 1] + (size_t) cut * kHcCoef, embd != nullptr};
+            if (!cut_out(c, err)) return fail(err);
+        }
         {
             float attn_ms = 0, ffn_ms = 0, all_ms = 0;
-            for (int il = 0; il < n_run; ++il) {
+            for (int il = lo; il < n_run; ++il) {
                 attn_ms += elapsed_ms(ev_[(size_t) il * 3], ev_[(size_t) il * 3 + 1]);
                 ffn_ms += elapsed_ms(ev_[(size_t) il * 3 + 1], ev_[(size_t) il * 3 + 2]);
             }
@@ -909,13 +946,13 @@ private:
             all_ms = elapsed_ms(ev_.back(), ev_[(size_t) last0 * 3 + 2]);
             // the first layer also carries the one-time tier load; the rest scale to a whole pass
             float rest_ms = all_ms;
-            if (last0 > 0) rest_ms = elapsed_ms(ev_[2], ev_[(size_t) last0 * 3 + 2]);
+            if (last0 > lo) rest_ms = elapsed_ms(ev_[(size_t) lo * 3 + 2], ev_[(size_t) last0 * 3 + 2]);
             if (nc_ > 1 && n_run > xcut_) {
                 const float t = elapsed_ms(ev_in_, ev_[(size_t) (n_run - 1) * 3 + 2]);
                 all_ms += t;
                 rest_ms += t;
             }
-            const float pass_ms = n_run > 1 ? rest_ms * (float) n_run / (float) (n_run - 1) : all_ms;
+            const float pass_ms = n_run - lo > 1 ? rest_ms * (float) (n_run - lo) / (float) (n_run - lo - 1) : all_ms;
             char far_note[48] = "";   // not `far`: a macro on Windows
             if (cut > 0) std::snprintf(far_note, sizeof far_note, ", %d of them to layer %d", cut, yl);
             xolotl::log::info("xolotl deepseek41", "prefill chunk of %d tokens%s: attention %.0f ms, ffn %.0f ms, engram %.0f ms "

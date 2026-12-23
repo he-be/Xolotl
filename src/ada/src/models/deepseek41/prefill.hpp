@@ -34,6 +34,21 @@ public:
     /// rows take the image router bias and no Engram; they enter `hist` as -1 (a dead id for the n-gram hash).
     virtual bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err,
                                 const model::PrefillCallbacks& callbacks) = 0;
+    /// A net split's front (net_split.hpp): called when a chunk of T tokens at pos0 has run this machine's layers. `x` and
+    /// `coef`: the streams and the last FFN's pre-mix of its last `near_rows` rows, which go on past the cut.
+    struct CutRows {
+        int64_t pos0;
+        int T, near_rows;
+        const float *x, *coef;
+        bool image;
+    };
+    std::function<bool(const CutRows& c, std::string& err)> cut_out;
+    /// Its back: takes rows row0.. of a chunk as the front's cut_out gave them (pinned host memory, copied on return), and
+    /// runs this machine's layers over the T rows taken, which stand at pos0..
+    virtual bool take_rows(int row0, int n, const float* x, const float* coef, std::string& err) = 0;
+    virtual bool run_taken(int T, int64_t pos0, bool image, std::string& err) = 0;
+    /// The most rows of a chunk.
+    virtual int capacity() const = 0;
     /// Drains and discards any prefetched next-chunk Engram reads (e.g. on prompt end, rewind or history restore).
     virtual void cancel_ahead() {}
     /// Opens temporary split-mode PeerShare helpers borrowing the idle partner GPU when free VRAM permits. Safe to

@@ -160,6 +160,12 @@ public:
     /// Registers a one-shot host callback fired inside the next routed_shared_window / routed_and_shared_staged once
     /// the GPU, peer, and CPU expert work is in flight and before waiting on peer/CPU joins.
     virtual void set_routed_overlap(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }
+    /// A net split's cut, between the device and pinned host memory (`out`: to the host), queued on the stream. The last
+    /// kv-source layer's compressed rows of the positions pos..pos+n (one a position) and their index keys:
+    virtual bool cut_rows(int64_t pos, int n, uint8_t* latents, uint8_t* keys, bool out, void* stream) = 0;
+    /// The candidate blocks its index left for the later index sources, of a decode window's rows (`batch` false) or of the
+    /// rows row0.. of the chunk the batched attention holds: [n][kMaxCandBlocks] and their counts [n].
+    virtual bool cut_cands(bool batch, int row0, int n, int32_t* cand, int32_t* cand_n, bool out, void* stream) = 0;
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
 };

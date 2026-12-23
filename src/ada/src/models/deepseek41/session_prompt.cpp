@@ -27,7 +27,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // a final short tail after a yield boundary runs decode windows on the whole tier
         // instead of reopening a prompt workspace just for a handful of tokens
         const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
-        if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
+        if (!m_.net_front() && !prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
             if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
             if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                 in_prompt_ = false;
@@ -44,7 +44,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
-                if (r.n_tokens < step_tail) {
+                if (r.n_tokens < step_tail && !m_.net_front()) {
                     if (short_prompt_) {
                         short_prompt_ = false;
                         if (!r.more) in_prompt_ = false;
@@ -68,10 +68,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
-            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
-                return prompt_failed(err);
+            bool left = false;
+            if (m_.net_back()) {
+                model::Status status = model::Status::Error;
+                if (!net_prefill(r, left, status, err)) return prompt_failed(err, status);
+            } else {
+                if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
+                    return prompt_failed(err);
+                left = prefill_->left_rows();
+            }
             kv_valid_ = (int64_t) hist_.size();
-            if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
+            if (left) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
                 close_prompt_path();
             } else if (r.between) {   // the windows run on the whole tier between the chunks
@@ -107,10 +114,11 @@ size_t Session::running_bytes() const {
     size_t n = 0;
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c]) n += op_[(size_t) c]->turn_bytes();
-    return n;
+    return n + (m_.net_back() ? net_state_bytes() : 0);
 }
 
 void Session::end_prompt() {
+    if (m_.net_back()) net_post(net::kEndPrompt, 0);
     in_prompt_ = false;
     reopen_plan_ = 0;
     last_drawn_.drawn = false;
@@ -238,7 +246,12 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     }
     if (split_) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
     tap_features();
-    if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err, callbacks)) return prompt_failed(err);
+    if (m_.net_back()) {
+        model::Status status = model::Status::Error;
+        if (!net_embeddings(rows, n_rows, pos, callbacks, status, err)) return prompt_failed(err, status);
+    } else if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err, callbacks)) {
+        return prompt_failed(err);
+    }
     kv_valid_ = (int64_t) hist_.size();
     close_prompt_path(/*reset_prompt=*/false);
     return {};
@@ -248,6 +261,8 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
 model::Result Session::kv_back(int64_t positions) {
     if (positions > m_.context()) return {model::Status::Refused, "deepseek41: positions past the context"};
     std::string e;
+    if (m_.net_back())
+        if (model::Result r = net_ask(net::kBack, positions); !r.ok()) return r;
     if (ensure_positions(positions, e)) return {};
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c]->kv_pool_short()) return {model::Status::Refused, e};
@@ -450,6 +465,7 @@ void Session::close_prompt_path(bool reset_prompt) {
 // taps into its own feature rows; the flush assembles the slots across cards (with a split the callback runs on
 // the card whose layer tapped, where the resolver stands for that card's rows).
 void Session::tap_features() {
+    if (m_.net_front()) prefill_->cut_out = [this](const Prefill::CutRows& c, std::string& err) { return net_chunk_give(c, err); };
     if (!drafter_) return;
     prefill_->layer_tap = [this](int il, const float* x, int T, void* st) {
         const int card = m_.card_of(il);

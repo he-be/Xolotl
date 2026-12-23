@@ -9,6 +9,11 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
         if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
         sync_rewind(pos);
     }
+    if (m_.net_back()) {   // the front's rings and compressor state are this checkpoint's host part
+        s.head.resize(net_state_bytes());
+        if (save)
+            if (model::Result r = net_ask(net::kRunSave, pos, nullptr, 0, s.head.data(), s.head.size()); !r.ok()) return r;
+    }
     op_[(size_t) 0]->turn_regions(s.regions);
     s.stream = stream_on(0);
     if (split_) {   // the head card's pieces follow the others in the checkpoint's bytes, moved on their own card
@@ -19,9 +24,11 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     return {};
 }
 
-model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (!ops_) return {model::Status::Error, "no state yet"};
     if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+    if (m_.net_back())
+        if (model::Result r = net_ask(net::kRunRestore, pos, head, net_state_bytes()); !r.ok()) return r;
     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
     whole_from_ = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
@@ -90,7 +97,7 @@ Session::ExpertCounts Session::expert_counts() const { return core::tier_counts(
 std::vector<Session::CardExperts> Session::experts_by_card() const { return core::tier_cards(tiers()); }
 
 double Session::off_card_expert_share() const {
-    const int64_t total = (int64_t) g_.n_layers * (int64_t) g_.n_expert;
+    const int64_t total = (int64_t) (m_.layer_hi() - m_.layer_lo()) * (int64_t) g_.n_expert;
     if (total <= 0) return 0.0;
     int64_t on_card = 0;
     for (const core::ExpertTier* t : tiers())
@@ -115,6 +122,8 @@ size_t Session::cells_bytes(int64_t positions) const {
     size_t n = 0;
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c]) n += op_[(size_t) c]->cache_bytes(positions);
+    if (m_.net_back())
+        for (const core::ConversationKv& k : net_cells(positions, false)) n += (size_t) k.cells / (size_t) k.page_size * (size_t) (ctxp::latent_row_bytes(m_.cache_format()) + ctxp::index_row_bytes(m_.cache_format()));
     return n;
 }
 
@@ -122,6 +131,12 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     if (!ops_) return {model::Status::Error, "no state yet"};
     std::string e;
     std::vector<core::ConversationKv> part;
+    if (m_.net_back()) {   // the front's caches, then this machine's copy of its last one: the list one machine saves
+        if (model::Result r = net_save_cells(kv, positions); !r.ok()) return r;
+        if (!op_[(size_t) 0]->save_cache(stream_on(0), positions, part, e)) return {model::Status::Error, e};
+        for (core::ConversationKv& k : part) kv.push_back(std::move(k));
+        return {};
+    }
     if (!op_[(size_t) 0]->save_cache(stream_on(0), positions, kv, e)) return {model::Status::Error, e};
     if (split_) {   // each card saves its own caches, in the global layer order the two lists keep together
         if (!op_[(size_t) head_]->save_cache(stream_on(head_), positions, part, e)) return {model::Status::Error, e};
@@ -135,7 +150,12 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (!ops_) return {model::Status::Error, "no state yet"};
     std::string e;
     if (!ensure_positions(positions, e)) return {model::Status::Error, e};
-    if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
+    if (m_.net_back()) {
+        if (model::Result r = net_restore_cells(kv, positions); !r.ok()) return r;
+        if (!op_[(size_t) 0]->restore_cache(stream_on(0), {kv.back()}, e)) return {model::Status::Error, e};
+    } else if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) {
+        return {model::Status::Error, e};
+    }
     if (split_) {
         size_t n0 = 0;
         for (int il = 0; il < g_.n_layers; ++il)
@@ -154,6 +174,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
+    if (m_.net_back()) net_post(net::kHistory, n, tokens, (size_t) n * sizeof(int32_t));
     if (prefill_) prefill_->cancel_ahead();
     hist_.assign(tokens, tokens + n);
     return {};
@@ -161,6 +182,7 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 void Session::kv_trim(int64_t positions) {
     const int64_t keep = std::max<int64_t>(0, positions);
+    if (m_.net_back()) net_post(net::kTrim, keep);
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         op_[(size_t) c]->trim_to(keep);
@@ -202,6 +224,7 @@ uint64_t Session::kv_room_wanted(int64_t) {
 // Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): the tiers' closed slots
 // open again.
 void Session::kv_room_take() {
+    if (m_.net_back()) net_post(net::kRoom, 0);
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

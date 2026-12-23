@@ -32,6 +32,7 @@ Session::~Session() {
     if (h_next_) cudaFreeHost(h_next_);
     if (h_emb_) cudaFreeHost(h_emb_);
     if (h_drawn_) cudaFreeHost(h_drawn_);
+    if (h_net_) cudaFreeHost(h_net_);
 }
 
 // One card's streams, graphs and buffers, freed with that card current: a graph belongs to the context of the
@@ -101,6 +102,10 @@ bool Session::init(std::string& err) {
     if (cudaHostAlloc((void**) &h_next_, (size_t) W * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
         cudaHostAlloc((void**) &h_emb_, (size_t) g_.n_embd * W * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
         err = "out of pinned host memory for the session";
+        return false;
+    }
+    if ((m_.net_front() || m_.net_back()) && cudaHostAlloc((void**) &h_net_, net_rows(kNetPiece).bytes, cudaHostAllocPortable) != cudaSuccess) {
+        err = "out of pinned host memory for the net split";
         return false;
     }
     // One pass per card: the first builds card 0's state in the members, set_card keeps it while the second

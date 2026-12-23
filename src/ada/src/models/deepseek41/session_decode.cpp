@@ -20,6 +20,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         dm.top_p = sampling_.top_p;
         dm.min_p = sampling_.min_p;
     }
+    if (m_.net_back()) net_draft(anchor, pos);   // the front commits its last window and makes the next one's row 0
     std::string err;
     if (!flush_features(pos, err) ||
         !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err, use_drawn ? &dm : nullptr))
@@ -30,7 +31,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         op_[(size_t) c]->commit_window(pos, stream_);
         op_[(size_t) c]->end_window();   // what is still queued runs while it drafts
     }
-    prepare_row0(anchor, pos);
+    if (!m_.net_back()) prepare_row0(anchor, pos);
     return {};
 }
 
@@ -127,6 +128,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     LossyWindow lossy(*this);
     in_prompt_ = false;
+    net_kind_ = kNetDecode;
     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
     if (r.row_tokens) {
         if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};

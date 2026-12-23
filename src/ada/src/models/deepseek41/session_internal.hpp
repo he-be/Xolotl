@@ -323,6 +323,38 @@ private:
                             const std::function<bool()>& stop, std::string& err);
     bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err);
     void sync_rewind(int64_t pos);
+
+    // ---- a net split (net_split.hpp, session_net.cpp): the front machine's half of this session
+    enum NetKind : int { kNetPrompt = 0, kNetDecode = 1, kNetPromptStart = 2 };
+    /// One frame's rows in the staging: the streams, the pre-mix, the candidate blocks, the compressed rows.
+    struct NetRows {
+        float *x, *coef;
+        int32_t *cand, *cand_n;
+        uint8_t *lat, *key;
+        size_t bytes;
+    };
+    NetRows net_rows(int n) const;
+    size_t net_state_bytes() const;
+    std::vector<core::ConversationKv> net_cells(int64_t positions, bool room) const;
+    // the back
+    bool net_begin(std::string& err);
+    void net_post(net::Op op, int64_t pos, const void* data = nullptr, size_t bytes = 0);
+    model::Result net_answer(void* out, size_t bytes);
+    model::Result net_ask(net::Op op, int64_t pos, const void* data = nullptr, size_t bytes = 0, void* out = nullptr, size_t out_bytes = 0);
+    bool net_step_send(const int32_t* tokens, int T, int64_t pos);
+    bool net_step_take(int T, int64_t pos);
+    void net_draft(int32_t anchor, int64_t pos);
+    bool net_prefill(const model::PrefillRequest& r, bool& left, model::Status& status, std::string& err);
+    bool net_embeddings(const float* rows, int n, int64_t pos, const model::PrefillCallbacks& cb, model::Status& status, std::string& err);
+    bool net_read(const int32_t* tokens, int64_t pos, const model::PrefillCallbacks& cb, model::Status& status, std::string& err);
+    model::Result net_save_cells(std::vector<core::ConversationKv>& kv, int64_t positions);
+    model::Result net_restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions);
+    // the front
+    bool net_step_give(int T, int64_t pos);
+    bool net_chunk_give(const Prefill::CutRows& c, std::string& err);
+    bool net_serve(std::string& err);
+    void net_handle(const net::Header& h, std::vector<uint8_t>& in, std::string& err);
+    void net_reply(const model::Result& r, const void* data = nullptr, size_t bytes = 0);
     // session_batch.cpp
     bool run_batch_head(const model::BatchView& v, int R, void* st);
     bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only);
@@ -481,6 +513,13 @@ private:
     cudaEvent_t feat_ev_ = nullptr;          // the last target layer's rows are in dfeat_
     cudaEvent_t feat_xfer_ev_ = nullptr;     // this card's feature rows crossed the cut (order only, never host-synced)
     int tap_rows_ = 0;           // the rows the running prompt chunk leaves in dfeat_
+    // a net split: the pinned staging of kNetPiece rows, the answers still on their way, and where the windows' time went
+    static constexpr int kNetPiece = 256;
+    uint8_t* h_net_ = nullptr;
+    int net_owed_ = 0, net_kind_ = 0;
+    int64_t net_t0_ = 0, net_windows_ = 0, net_wait_us_ = 0, net_front_us_ = 0, net_round_us_ = 0;
+public:
+    bool net_start(std::string& err);
 };
 
 }  // namespace xolotl::models::deepseek41
