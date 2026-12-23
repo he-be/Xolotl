@@ -198,7 +198,15 @@ bool Link::recv_bytes(void* p, size_t n, std::string& err) {
 bool Link::recv(Header& h, std::string& err) {
     if (!recv_bytes(&h, sizeof h, err)) return false;
     if (h.magic != Header{}.magic) {
-        err = "net split: the peer speaks another protocol";
+        if ((h.magic & 0xffff0000u) == kWireTag) {
+            err = "net split: the other machine's engine speaks version " + std::to_string(h.magic & 0xffff) +
+                  " of the link, this one version " + std::to_string(kWireVersion) + ": build both from matching sources";
+            std::string e;
+            const Header mine;
+            send_bytes(&mine, sizeof mine, e);   // the other end reads this version from it
+        } else {
+            err = "net split: the peer speaks another protocol";
+        }
         close();
         return false;
     }

@@ -33,8 +33,13 @@ enum Op : uint32_t {
     kRows, kNear, kChunkEnd,   ///< a read's stream: compressed rows, rows that go on past the cut, a chunk of the front is done
 };
 
+/// The version of what crosses the link: raise it with any change to Op, Header, a payload or the order of the calls. The
+/// two machines may run different engines, whose copies of these files must match.
+constexpr uint32_t kWireVersion = 1;
+constexpr uint32_t kWireTag = 0x4E530000;   ///< the magic's upper half; the lower one is the version
+
 struct Header {
-    uint32_t magic = 0x344C5358;
+    uint32_t magic = kWireTag | kWireVersion;
     uint32_t op = 0;
     int32_t status = 0, n = 0;
     int64_t pos = 0, a = 0, b = 0, c = 0;
