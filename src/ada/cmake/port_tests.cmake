@@ -1,6 +1,6 @@
 # cmake/port_tests.cmake - the checks of the sm_86 main card and the sm_70 peer card (-DXOLOTL_PORT_TESTS=ON). The rest of
 # BUILD_TESTING needs upstream's tests/ folder, which this tree does not carry. Sources in tests/port: Basalt-Ampere d1b7be1 (MIT).
-foreach(_t exl3_gpu_parity iq_multi_parity)
+foreach(_t exl3_gpu_parity iq_multi_parity expert_format_bench)
   add_executable(port_${_t} tests/port/${_t}.cpp)
   target_include_directories(port_${_t} PRIVATE ${_gpu_include_directories})
   target_link_libraries(port_${_t} PRIVATE kernels kernels_cpu ggml_quants artifact ${_gpu_runtime_target})
