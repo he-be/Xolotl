@@ -1,6 +1,8 @@
 // include/xolotl/prefill/cpu_rows.hpp - input rows for the CPU share of a prompt's experts.
 #pragma once
 
+#include "xolotl/core/memcpy_batch.hpp"
+
 #include <cuda_runtime_api.h>
 
 #include <cstddef>
@@ -41,10 +43,7 @@ inline cudaError_t copy_cpu_inputs(float* host, const float* x, size_t width, co
         src[runs] = x + (size_t) tokens[first] * width;
         bytes[runs++] = (i - first) * width * sizeof(float);
     }
-    cudaMemcpyAttributes attr{};
-    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-    size_t first = 0;
-    return cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), runs, &attr, &first, 1, stream);
+    return core::memcpy_batch_call(dst.data(), src.data(), bytes.data(), runs, true, stream);
 }
 
 }  // namespace xolotl::prefill

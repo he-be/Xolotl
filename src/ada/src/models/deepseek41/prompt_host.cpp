@@ -1,6 +1,7 @@
 // src/models/deepseek41/prompt_host.cpp - see prompt_host.hpp.
 #include "models/deepseek41/prompt_host.hpp"
 
+#include "xolotl/core/memcpy_batch.hpp"
 #include "xolotl/ggml/ggml.h"
 #include "xolotl/kernels/cpu/exl3_cpu.hpp"
 #include "xolotl/kernels/cpu/native_expert.hpp"
@@ -43,11 +44,8 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
         dst[i] = hrows + i * n;
         src[i] = x + (size_t) tokens[i] * n;
     }
-    cudaMemcpyAttributes attr{};
-    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-    size_t first = 0;
     const auto st = (cudaStream_t) stream;
-    const cudaError_t submitted = cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), count, &attr, &first, 1, st);
+    const cudaError_t submitted = core::memcpy_batch_call(dst.data(), src.data(), bytes.data(), count, true, st);
     // Drain even on a failed submission before the caller can reuse the shared pinned rows.
     const cudaError_t completed = cudaStreamSynchronize(st);
     return submitted == cudaSuccess && completed == cudaSuccess;
