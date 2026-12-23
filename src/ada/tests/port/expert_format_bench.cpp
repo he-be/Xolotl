@@ -24,7 +24,8 @@ int main() {
     CK(cudaStreamCreate(&s));
     struct F { const char* name; int gu, d; };
     const F fmts[] = {{"EXL3 1.5", 163, 163}, {"EXL3 2.0", 164, 164}, {"EXL3 3.0", 166, 166},
-                      {"Q2_0", 42, 42}, {"Q3_K", 11, 11}, {"MXFP4", 39, 39}};
+                      {"Q2_0", 42, 42}, {"Q3_K", 11, 11}, {"MXFP4", 39, 39},
+                      {"IQ2XXS/MX", 16, 39}, {"IQ3XXS/MX", 18, 39}, {"IQ3XXS/3S", 18, 21}, {"IQ2_S/MX", 17, 39}};
     const std::pair<int, int> shapes[] = {{1, 1}, {3, 1}, {6, 1}, {6, 2}, {6, 4}};
     const size_t cap = (size_t) 1 << 30;
     std::vector<uint8_t> rnd(cap / 4);
