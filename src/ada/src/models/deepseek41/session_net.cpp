@@ -304,17 +304,26 @@ model::Result Session::net_restore_cells(const std::vector<core::ConversationKv>
     net::Link& l = m_.net_link();
     const std::vector<core::ConversationKv> shape = net_cells(positions, false);
     if (kv.size() != shape.size() + 1) return {model::Status::Error, "deepseek41: a parked conversation has other caches"};
-    for (const core::ConversationKv& k : kv)
-        if (k.k.size() != (size_t) (k.cells / k.page_size) * (size_t) ctxp::latent_row_bytes(m_.cache_format()) ||
-            k.v.size() != (size_t) (k.cells / k.page_size) * (size_t) ctxp::index_row_bytes(m_.cache_format()) ||
-            (uint64_t) (k.cells / k.page_size) != ctxp::cache_rows(positions, (int) k.page_size))
+    // A store cuts the caches at `positions`: where a ratio divides it, the row of the group not begun yet is missing.
+    const size_t lat = (size_t) ctxp::latent_row_bytes(m_.cache_format()), idx = (size_t) ctxp::index_row_bytes(m_.cache_format());
+    for (size_t i = 0; i < kv.size(); ++i) {
+        const core::ConversationKv& k = kv[i];
+        const int64_t ratio = k.page_size, rows = ratio > 0 ? k.cells / ratio : 0;
+        if (ratio <= 0 || (i < shape.size() && ratio != shape[i].page_size) || k.format != ctxp::cell_format(m_.cache_format()) ||
+            rows < (positions + ratio - 1) / ratio || rows > (int64_t) ctxp::cache_rows(positions, (int) ratio) ||
+            k.k.size() != (size_t) rows * lat || k.v.size() != (size_t) rows * idx)
             return {model::Status::Error, "deepseek41: a parked conversation has other caches"};
+    }
     if (!net_begin(e) || !l.send(head(net::kCellsRestore, positions), nullptr, 0, e)) return {model::Status::Error, e};
     ++net_owed_;
-    for (const core::ConversationKv& k : kv)
+    const std::vector<uint8_t> none(std::max(lat, idx), 0);   // the front reads whole caches: the missing row as zeros
+    for (const core::ConversationKv& k : kv) {
+        const bool cut = (uint64_t) (k.cells / k.page_size) < ctxp::cache_rows(positions, (int) k.page_size);
         for (const core::ConversationBuffer* b : {&k.k, &k.v})
-            if (!b->visit(0, b->size(), [&](const uint8_t* p, size_t n, size_t) { core::progress_beat(); return l.send_bytes(p, n, e); }))
+            if (!b->visit(0, b->size(), [&](const uint8_t* p, size_t n, size_t) { core::progress_beat(); return l.send_bytes(p, n, e); }) ||
+                (cut && !l.send_bytes(none.data(), b == &k.k ? lat : idx, e)))
                 return {model::Status::Error, e};
+    }
     return net_answer(nullptr, 0);
 }
 
